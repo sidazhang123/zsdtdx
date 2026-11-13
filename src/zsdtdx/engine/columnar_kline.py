@@ -1,6 +1,6 @@
 """模块：`engine/columnar_kline.py`。
 
-职责：列式分页、占位过滤、去重和多任务窗口复用，交付适配单独实现。
+职责：列式分页、去重和多任务窗口复用，交付适配单独实现。
 边界：复用统一客户端的市场路由与协议调用，不创建线程或公开输出模式。
 """
 
@@ -145,19 +145,7 @@ def fetch_chunk_columns(client, tasks, kind="stock", qfq=True):
                 break
             raw_count = len(page)
             oldest = int(np.min(page.columns["_ts"]))
-            if client.output_cfg.get("filter_suspended_placeholder_bar", True):
-                d = page.columns
-                volume = d.get("vol", d.get("trade"))
-                placeholder = (
-                    (d["open"] == d["close"])
-                    & (d["open"] == d["high"])
-                    & (d["open"] == d["low"])
-                    & (np.abs(volume) <= 1e-8)
-                    & (np.abs(d["amount"]) <= 1e-8)
-                )
-                page = page.take(~placeholder)
-            if len(page):
-                pages.append(page)
+            pages.append(page)
             offset += raw_count
             if oldest <= boundary or raw_count < size:
                 break

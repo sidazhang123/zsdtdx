@@ -632,7 +632,7 @@ def get_future_kline(
 
     并行提示:
     - 线程数由 `parallel.thread_workers` 指定；所有入口共享线程与 host 配额。
-    - 大批量任务建议自行分批，避免内存过高；无成交数据可能返回空行。
+    - 大批量任务建议自行分批，避免内存过高。服务端未返回区间内的 K 线时，结果可能为空。
     """
     return fetch_future_kline(
         codes=codes,

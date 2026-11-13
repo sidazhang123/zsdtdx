@@ -228,7 +228,6 @@ def test_index_kline_at_most_one_refresh_per_request():
     client.std_pool = MagicMock()
     client.ex_pool = MagicMock()
     client._pool_call_allow_none = lambda *args, **kwargs: []
-    client._append_raw_kline_page_rows = lambda rows, page: None
     client._normalize_index_kline_rows = lambda **kwargs: []
     client._to_datetime_no_df = UnifiedTdxClient._to_datetime_no_df.__get__(
         client, UnifiedTdxClient
@@ -367,13 +366,9 @@ def test_paginate_kline_pages_no_df_and_pandas_boundaries():
             return pages[1]
         return None
 
-    client._append_raw_kline_page_rows = (
-        UnifiedTdxClient._append_raw_kline_page_rows.__get__(client, UnifiedTdxClient)
-    )
     client._to_datetime_no_df = UnifiedTdxClient._to_datetime_no_df.__get__(
         client, UnifiedTdxClient
     )
-    client._is_placeholder_raw_kline_row = lambda row: False
 
     rows = client._paginate_kline_pages(
         page_size=2,
@@ -399,13 +394,9 @@ def test_paginate_kline_short_page_is_terminal():
     """输入非空短页。输出按协议末页语义停止，不再发起多余的后继请求。"""
     client = UnifiedTdxClient.__new__(UnifiedTdxClient)
     client.pagination = {"max_kline_pages": 10}
-    client._append_raw_kline_page_rows = (
-        UnifiedTdxClient._append_raw_kline_page_rows.__get__(client, UnifiedTdxClient)
-    )
     client._to_datetime_no_df = UnifiedTdxClient._to_datetime_no_df.__get__(
         client, UnifiedTdxClient
     )
-    client._is_placeholder_raw_kline_row = lambda row: False
     pages = {
         0: [{"datetime": "2020-06-02 15:00:00"}],
         1: [{"datetime": "2020-06-01 15:00:00"}],

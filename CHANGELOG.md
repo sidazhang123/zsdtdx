@@ -1,3 +1,8 @@
+## v3.0.12 - 2026-11-13
+
+- 股票（含港股通）、指数、板块和期货 K 线保留行情服务器返回的四价相等且量额为零的记录。
+- 移除占位 K 线过滤逻辑及其配置项，覆盖列式抓取和客户端兼容路径。
+
 ## v3.0.11 - 2026-11-06
 
 - `get_block_kline()`、`fetch_block_kline()`、`ParallelKlineFetcher.fetch_block_tasks_sync/async`、`TdxHq_API.get_block_bars()` 与 `GetBlockBarsCmd.setParams()` 全链路支持 `qfq: bool = True` 参数入口（与 `get_stock_kline()` 签名对齐）。

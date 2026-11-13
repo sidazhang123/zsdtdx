@@ -87,7 +87,6 @@ from zsdtdx.util.log import log
 _PACKAGE_DIR = Path(__file__).resolve().parent.parent
 _DEFAULT_CONFIG_PATH = _PACKAGE_DIR / "config.yaml"
 _DEFAULT_MAX_KLINE_PAGES = TDXParams.MAX_KLINE_PAGES
-_SUSPENDED_PLACEHOLDER_EPS = 1.0e-20
 _INDEX_LOOKUP_MAX_CANDIDATES = 10
 
 
@@ -2580,60 +2579,6 @@ class UnifiedTdxClient:
             raise ValueError(f"股票代码未找到: {code}")
         return normalized_code, route
 
-    def _raw_kline_row_volume(self, row: Dict[str, Any]) -> Optional[float]:
-        """原始 K 线行成交量：优先 vol，其次 trade，再次 volume。"""
-        vol_v = self._safe_float_no_df(row.get("vol"))
-        if vol_v is not None:
-            return vol_v
-        trade_v = self._safe_float_no_df(row.get("trade"))
-        if trade_v is not None:
-            return trade_v
-        return self._safe_float_no_df(row.get("volume"))
-
-    def _is_placeholder_raw_kline_row(self, row: Dict[str, Any]) -> bool:
-        """
-        输入：socket 原始 K 线行。
-        输出：True 表示 o=h=l=c 且成交量/额近零的占位条，取 bar 时应跳过。
-
-        实现说明：OHLC 在 parser 层经 `np.round(..., 2)` 原地刻度后位级稳定，
-        因此此处 `==` 浮点等比较不会因 IEEE-754 微差出现假阴性；
-        若上游改动 OHLC 精度策略需同步评估此判定。
-        """
-        if not bool(self.output_cfg.get("filter_suspended_placeholder_bar", True)):
-            return False
-        if not isinstance(row, dict):
-            return False
-        eps = _SUSPENDED_PLACEHOLDER_EPS
-        open_v = self._safe_float_no_df(row.get("open"))
-        close_v = self._safe_float_no_df(row.get("close"))
-        high_v = self._safe_float_no_df(row.get("high"))
-        low_v = self._safe_float_no_df(row.get("low"))
-        if None in (open_v, close_v, high_v, low_v):
-            return False
-        if not (open_v == close_v == high_v == low_v):
-            return False
-        volume_v = self._raw_kline_row_volume(row)
-        amount_v = self._safe_float_no_df(row.get("amount"))
-        vol_tiny = volume_v is None or abs(volume_v) <= eps
-        amount_tiny = amount_v is None or abs(amount_v) <= eps
-        return vol_tiny and amount_tiny
-
-    def _append_raw_kline_page_rows(
-        self,
-        rows: List[Dict[str, Any]],
-        raw_page: List[Dict[str, Any]],
-    ) -> int:
-        """
-        将一页 socket 原始 bar 逐条写入 rows（跳过占位条）。
-
-        输出：原始页长度，供 start+=len(raw_page) 分页偏移；与是否含占位条无关。
-        """
-        raw_page = list(raw_page or [])
-        for row in raw_page:
-            if isinstance(row, dict) and not self._is_placeholder_raw_kline_row(row):
-                rows.append(row)
-        return len(raw_page)
-
     def _paginate_kline_pages(
         self,
         *,
@@ -2670,7 +2615,7 @@ class UnifiedTdxClient:
             if not page:
                 break
             raw_page = list(page)
-            self._append_raw_kline_page_rows(out_rows, raw_page)
+            out_rows.extend(row for row in raw_page if isinstance(row, dict))
             oldest_raw = (
                 raw_page[0].get("datetime") if isinstance(raw_page[0], dict) else None
             )
@@ -3220,8 +3165,6 @@ class UnifiedTdxClient:
         _n = _n_ref[0] if _n_ref else len(cache_rows)
         for row in page_rows or []:
             if not isinstance(row, dict):
-                continue
-            if self._is_placeholder_raw_kline_row(row):
                 continue
             try:
                 parsed_dt = self._to_datetime_no_df(row.get("datetime"))
@@ -6565,9 +6508,6 @@ class UnifiedTdxClient:
         for col in ["open", "close", "high", "low"]:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
-        df = self._filter_placeholder_ohlc_equal_rows(df)
-        if df.empty:
-            return pd.DataFrame()
         df["date"] = df["datetime"].dt.strftime("%Y-%m-%d")
         df["code"] = str(code)
         df["market"] = int(market)
@@ -6685,7 +6625,6 @@ class UnifiedTdxClient:
             .sort_values("datetime")
             .reset_index(drop=True)
         )
-        result = self._filter_placeholder_ohlc_equal_rows(result)
         if result.empty:
             return pd.DataFrame(columns=base_cols)
         return result
@@ -6728,55 +6667,6 @@ class UnifiedTdxClient:
             .reset_index(drop=True)
         )
         return result
-
-    def _filter_placeholder_ohlc_equal_rows(self, df: pd.DataFrame) -> pd.DataFrame:
-        """输入K线DataFrame，输出过滤后的DataFrame；用于剔除占位条；空表直接返回。"""
-        if df is None or df.empty:
-            return df
-        if not bool(self.output_cfg.get("filter_suspended_placeholder_bar", True)):
-            return df
-
-        required_cols = {"open", "close", "high", "low"}
-        if not required_cols.issubset(set(df.columns)):
-            return df
-
-        result = df.copy()
-
-        open_v = pd.to_numeric(result["open"], errors="coerce")
-        close_v = pd.to_numeric(result["close"], errors="coerce")
-        high_v = pd.to_numeric(result["high"], errors="coerce")
-        low_v = pd.to_numeric(result["low"], errors="coerce")
-
-        # 规则1：OHLC完全相等。
-        equal_ohlc = (
-            open_v.notna()
-            & close_v.notna()
-            & high_v.notna()
-            & low_v.notna()
-            & open_v.eq(close_v)
-            & open_v.eq(high_v)
-            & open_v.eq(low_v)
-        )
-
-        # 规则2：成交量和成交额为0或极小异常值。
-        vol_col = None
-        for name in ["volume", "vol", "trade"]:
-            if name in result.columns:
-                vol_col = name
-                break
-        if vol_col is None or "amount" not in result.columns:
-            return result.reset_index(drop=True)
-
-        eps = _SUSPENDED_PLACEHOLDER_EPS
-        vol_v = pd.to_numeric(result[vol_col], errors="coerce").abs()
-        amount_v = pd.to_numeric(result["amount"], errors="coerce").abs()
-        tiny_turnover = vol_v.le(eps) & amount_v.le(eps)
-
-        placeholder_mask = equal_ohlc & tiny_turnover
-
-        if bool(placeholder_mask.any()):
-            result = result.loc[~placeholder_mask].copy()
-        return result.reset_index(drop=True)
 
     def _resolve_stock_codes(self, codes: Optional[Any], freq: str) -> List[str]:
         """输入股票代码参数，输出可查询代码列表；用于统一 code 解析；codes=None 时按配置范围取全量。"""

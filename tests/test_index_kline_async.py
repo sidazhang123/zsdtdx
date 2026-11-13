@@ -77,16 +77,13 @@ class TestChunkCacheCoversEnd(unittest.TestCase):
         )
 
 
-class TestPlaceholderRawKlineFilter(unittest.TestCase):
-    def test_skip_ohlc_equal_zero_volume(self):
+class TestRawKlineRows(unittest.TestCase):
+    def test_pagination_and_cache_keep_flat_zero_turnover_bar(self):
+        """兼容路径的分页和分片缓存均保留零成交平价记录。"""
         from zsdtdx.engine.unified_client import UnifiedTdxClient
 
         client = UnifiedTdxClient.__new__(UnifiedTdxClient)
-        client.output_cfg = {
-            "filter_suspended_placeholder_bar": True,
-            "suspended_placeholder_eps": 1.0e-20,
-        }
-        placeholder = {
+        flat_bar = {
             "open": 1.0,
             "high": 1.0,
             "low": 1.0,
@@ -104,43 +101,18 @@ class TestPlaceholderRawKlineFilter(unittest.TestCase):
             "amount": 1000.0,
             "datetime": "2026-05-18 11:30",
         }
-        self.assertTrue(
-            UnifiedTdxClient._is_placeholder_raw_kline_row(client, placeholder)
+        raw_page = [normal, flat_bar]
+        rows = client._paginate_kline_pages(
+            page_size=800,
+            start_boundary=dt.datetime(2026, 5, 18),
+            boundary_mode="no_df",
+            fetch_page=lambda _: raw_page,
         )
-        self.assertFalse(UnifiedTdxClient._is_placeholder_raw_kline_row(client, normal))
+        self.assertEqual(rows, raw_page)
 
-    def test_append_page_keeps_normal_bars_when_page_has_placeholder(self):
-        from zsdtdx.engine.unified_client import UnifiedTdxClient
-
-        client = UnifiedTdxClient.__new__(UnifiedTdxClient)
-        client.output_cfg = {
-            "filter_suspended_placeholder_bar": True,
-            "suspended_placeholder_eps": 1.0e-20,
-        }
-        placeholder = {
-            "open": 1.0,
-            "high": 1.0,
-            "low": 1.0,
-            "close": 1.0,
-            "trade": 0,
-            "amount": 0.0,
-            "datetime": "2026-05-18 13:15",
-        }
-        normal = {
-            "open": 1.0,
-            "high": 1.1,
-            "low": 0.9,
-            "close": 1.05,
-            "trade": 100,
-            "amount": 1000.0,
-            "datetime": "2026-05-18 11:30",
-        }
-        raw_page = [placeholder, normal]
-        rows: list = []
-        raw_len = UnifiedTdxClient._append_raw_kline_page_rows(client, rows, raw_page)
-        self.assertEqual(raw_len, 2)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["datetime"], "2026-05-18 11:30")
+        cache_rows: list = []
+        client._merge_chunk_cache_page_rows(page_rows=raw_page, cache_rows=cache_rows)
+        self.assertEqual([row for _, row in cache_rows], raw_page)
 
 
 class TestIndexChunkCache(unittest.TestCase):
@@ -152,7 +124,6 @@ class TestIndexChunkCache(unittest.TestCase):
 
         client = UnifiedTdxClient.__new__(UnifiedTdxClient)
         client.pagination = {"standard_kline_page_size": 800, "max_kline_pages": 300}
-        client.output_cfg = {"filter_suspended_placeholder_bar": False}
         client._shared_chunk_cache = ChunkLocalRowCache()
         client._normalize_freq = UnifiedTdxClient._normalize_freq.__get__(
             client, UnifiedTdxClient

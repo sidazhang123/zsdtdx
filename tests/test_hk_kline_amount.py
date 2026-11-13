@@ -12,7 +12,6 @@ def _normalizer_client() -> UnifiedTdxClient:
     client._normalize_freq = lambda freq: str(freq)
     client._stock_code_with_prefix_no_df = lambda **kwargs: str(kwargs["code"])
     client._stock_code_with_prefix = lambda **kwargs: str(kwargs["code"])
-    client._filter_placeholder_ohlc_equal_rows = lambda frame: frame
     return client
 
 
@@ -103,3 +102,33 @@ def test_standard_stock_amount_is_not_clamped():
 
     assert result.iloc[0]["amount"] == -1
     assert result.iloc[0]["volume"] == 5
+
+
+def test_hk_dataframe_keeps_flat_zero_turnover_bar():
+    """港股原始 DataFrame 和字段规范化均保留零成交平价记录。"""
+    client = _normalizer_client()
+    rows = [
+        {
+            "open": 0.31,
+            "high": 0.31,
+            "low": 0.31,
+            "close": 0.31,
+            "trade": 0,
+            "amount": 0,
+            "datetime": "2026-09-17 10:15:00",
+        }
+    ]
+    frame = client._kline_dataframe(
+        rows,
+        "00410",
+        71,
+        "港股通",
+        "ex",
+        "15",
+        pd.Timestamp("2026-09-17 09:30"),
+        pd.Timestamp("2026-09-17 16:00"),
+    )
+    result = client._normalize_stock_kline_fields(frame, "ex", 71, "00410", "15")
+
+    assert len(result) == 1
+    assert result.iloc[0]["volume"] == result.iloc[0]["amount"] == 0

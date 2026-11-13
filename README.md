@@ -624,7 +624,7 @@ with get_client():
 **返回:**
 
 - DataFrame 字段: code, freq, open, close, high, low, settlement_price, volume, datetime
-- 大批量建议自行分批；无成交数据可能为空。
+- 大批量建议自行分批。服务端未返回区间内的 K 线时，结果可能为空。
 
 
 
@@ -1021,9 +1021,6 @@ output:
   # 批量接口默认 batch_size（按“代码数”分批，不是按K线行数）。
   # 取值: 正整数
   default_batch_size: 100
-  # 是否过滤停牌/占位K线。
-  # 取值: true/false
-  filter_suspended_placeholder_bar: true
 
 index_kline:
   # 指数别名：先将用户输入转换为标准名称，再执行精确匹配。

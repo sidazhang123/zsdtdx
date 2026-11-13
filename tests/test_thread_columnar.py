@@ -448,7 +448,6 @@ def test_concurrent_jobs_keep_adjustment_and_duplicate_results_isolated(monkeypa
     controller.update_hosts("std", [("s", 7709)])
     controller.update_hosts("ex", [("e", 7720)])
     client = UnifiedTdxClient.__new__(UnifiedTdxClient)
-    client.output_cfg = {"filter_suspended_placeholder_bar": True}
     client._resolve_stock_route_no_df = lambda code, freq, source: (
         code,
         {"source": "std", "market": 0},
@@ -753,6 +752,47 @@ def test_drip_feed_uses_cumulative_deadline():
         assert runtime.stop() == 0
         server.join(timeout=1)
         listener.close()
+
+
+@pytest.mark.parametrize(
+    "kind,source",
+    [
+        ("stock", "std"),
+        ("stock", "ex"),
+        ("index", "ex"),
+        ("block", "std"),
+        ("future", "ex"),
+    ],
+)
+def test_kline_keeps_flat_zero_turnover_bars(monkeypatch, kind, source):
+    """各类 K 线保留四价相等且量额均为零的服务端记录。"""
+    from zsdtdx.engine import columnar_kline as ck
+    from zsdtdx.engine.unified_client import UnifiedTdxClient
+
+    client = UnifiedTdxClient.__new__(UnifiedTdxClient)
+    volume_column = "trade" if source == "ex" else "vol"
+    clocks = np.array([202301031500, 202301041500, 202301051500, 202301061500])
+    page = KlineColumns(
+        {
+            "open": np.array([10, 10, 10, 10]),
+            "close": np.array([10, 11, 10, 10]),
+            "high": np.array([10, 11, 10, 10]),
+            "low": np.array([10, 10, 10, 10]),
+            volume_column: np.array([0, 0, 1, 0]),
+            "amount": np.array([0, 0, 0, 1]),
+            "_clock": clocks,
+            "_ts": timestamps_for(clocks),
+        }
+    )
+    monkeypatch.setattr(
+        ck, "_resolve_route", lambda *args: ("sample", {"source": source})
+    )
+    monkeypatch.setattr(ck, "_page", lambda *args: (page, 800))
+    task = dict(freq="d", start_time="2023-01-03 09:00", end_time="2023-01-06 16:00")
+    result = ck.fetch_chunk_columns(client, [task], kind)["results"][0]
+
+    assert result["error"] is None
+    np.testing.assert_array_equal(result["columns"].columns["_clock"], clocks)
 
 
 @pytest.mark.parametrize(

@@ -416,16 +416,12 @@ class TestGetVolumeParityFuzz:
 
 
 # =============================================================================
-# F-aux: 离线快速回归 — Stock & Index parser → normalize → 占位过滤端到端
+# F-aux: 离线快速回归 — 标准 K 线解析
 # =============================================================================
 
 
 class TestParseToNormalizeOffline:
-    """
-    端到端离线回归：构造合成 body_buf →
-    parser → _normalize_stock_kline_rows → 占位过滤；
-    验证 9 字段 schema 不动、数值刻度正确、占位 bar 被过滤。
-    """
+    """使用合成回包验证标准 K 线解析的字段结构。"""
 
     @staticmethod
     def _encode_price_varint(value: int) -> bytes:

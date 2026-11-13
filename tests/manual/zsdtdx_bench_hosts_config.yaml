@@ -49,7 +49,6 @@ stock_stat:
 output:
   return_df_default: true
   default_batch_size: 100
-  filter_suspended_placeholder_bar: true
 
 index_kline:
   aliases:
