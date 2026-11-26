@@ -5,7 +5,7 @@
 1. 解析 `infoharbor_block.dat` 正文，得到概念、风格、指数板块与成分代码。
 2. 解析 `tdxhy.cfg` 与 `tdxzs.cfg`，得到通达信基础行业板块与成分代码。
 3. 解析 `tdxzs3.cfg` 的研究行业中类和小类。小类名称存在时归入小类，否则归入上一级中类。
-4. 不解析 `spblock.dat`，不产生补充成分。
+4. 股票归属可从 `spblock.dat` 读取融资融券成分，归入风格板块。
 5. 同分类且同板块编码（`880xxx`/`881xxx`）的板块合并成分，名称取字符长度更长者（等长时优先目录全称）；无编码或不同编码的同名板块不合并成分。
 6. 用股票代码名称表收成 `{names, map}`，板块身份为（中文分类名称，板块名称）。
 
@@ -13,7 +13,7 @@
 1. 不访问网络，不读写缓存，不生成 pkl 文件。
 2. 成分只认市场号 0/1/2 与 6 位代码；没有股票名称字段。
 3. 基础行业只收 `tdxzs.cfg` 里行业码为 `T` 加数字、且分类字段为 2 的行。
-4. 不解析补充成分。
+4. `spblock.dat` 仅使用融资融券一段，成分须命中股票码表。
 5. 研究行业中类只收五位 X 码，小类只收七位 X 码；大类不生成板块。小类码没有名称时，股票归入上一级中类。
 """
 
@@ -37,6 +37,8 @@ _TDX_INDUSTRY_CODE = re.compile(r"^T\d+$")
 _RESEARCH_KIND = "12"
 # 板块指数代码。目录全称按这个代码对齐，不按简称对齐。
 _BLOCK_CODE = re.compile(r"^88\d{4}$")
+MARGIN_FINANCING_BLOCK_NAME = "融资融券"
+_SPBLOCK_STOCK_CODE = re.compile(r"[012][0-9]{6}")
 
 
 def _prefixed_stock_code(market: int, code: str) -> str:
@@ -448,7 +450,7 @@ def prepare_concept_blocks(
     1. 概念函数和对照脚本共用这一条组装路径。
     边界条件：
     1. zip 缺少成员时跳过该来源。
-    2. 不解析补充成分。
+    2. 只组装概念文件和行业归属，融资融券的补充名单由股票归属入口处理。
     """
     zs_raw = read_zip_entry(zip_raw, TDXParams.TDXZS_ZIP_MEMBER)
     zs3_raw = read_zip_entry(zip_raw, TDXParams.TDXZS3_ZIP_MEMBER)
@@ -457,6 +459,50 @@ def prepare_concept_blocks(
     blocks.extend(parse_tdx_industry_blocks(hy_raw, zs_raw))
     blocks.extend(parse_research_industry_blocks(hy_raw, zs3_raw))
     return prepare_concept_blocks_from_parsed(blocks, full_names)
+
+
+def parse_margin_financing_block(
+    zip_raw: bytes, code_name: Dict[str, str]
+) -> List[dict]:
+    """从 zhb.zip 只读取融资融券段，返回能用股票码表命名的风格成分。"""
+    try:
+        raw = read_zip_entry(zip_raw, TDXParams.SPBLOCK_ZIP_MEMBER)
+    except Exception:
+        # 压缩成员读取失败时只跳过补充成分，保留其它来源的板块结果。
+        return []
+    codes: Dict[Tuple[int, str], None] = {}
+    in_margin_block = False
+    for line in _decode_gbk(raw).splitlines():
+        line = line.strip()
+        if line.startswith("#"):
+            if in_margin_block:
+                break
+            in_margin_block = (
+                line[1:].partition(",")[0].strip() == MARGIN_FINANCING_BLOCK_NAME
+            )
+            continue
+        if not in_margin_block:
+            continue
+        token = line.partition(",")[0].strip()
+        if _SPBLOCK_STOCK_CODE.fullmatch(token) is None:
+            continue
+        market, code = int(token[0]), token[1:]
+        if (
+            code == "000000"
+            or not str(code_name.get(_prefixed_stock_code(market, code)) or "").strip()
+        ):
+            continue
+        codes[(market, code)] = None
+    if not codes:
+        return []
+    return [
+        {
+            "name": MARGIN_FINANCING_BLOCK_NAME,
+            "kind": "FG",
+            "block_code": "",
+            "codes": list(codes),
+        }
+    ]
 
 
 def build_stock_concepts_from_named_files(
@@ -471,23 +517,22 @@ def build_stock_concepts_from_named_files(
     输入：
     1. block_raw: `infoharbor_block.dat`。
     2. hy_raw: `tdxhy.cfg`。
-    3. zip_raw: `zhb.zip`，需能读出行业目录。不读取 `spblock.dat`。
+    3. zip_raw: `zhb.zip`，含行业目录与 `spblock.dat`。
     4. code_name: `前缀代码 -> 股票名称`。
     输出：
     1. 与 `build_stock_concept_payload` 相同。
     用途：
-    1. 概念、风格、指数、基础行业、研究行业中类和小类合成一份归属。不含补充成分。
+    1. 概念、风格、指数、基础行业、研究行业中类和小类合成一份归属。
     边界条件：
     1. zip 缺少成员时该来源为空，其它来源仍参与。
-    2. 不解析 `spblock.dat`。
+    2. `spblock.dat` 仅为风格板块「融资融券」补充股票码表内的成分。
     3. 同分类同 `88xxxx` 编码的板块合并为一条，名称取字符长度更长者（等长时优先目录全称）。
     4. 研究行业小类有名称时归入小类；小类名称不存在时归入上一级中类。
     5. 不同编码但成分相同的不同板块名都返回；不同编码但板块名相同时不合并成分。
     """
-    return build_stock_concept_payload(
-        prepare_concept_blocks(block_raw, hy_raw, zip_raw),
-        code_name,
-    )
+    blocks = prepare_concept_blocks(block_raw, hy_raw, zip_raw)
+    blocks.extend(parse_margin_financing_block(zip_raw, code_name))
+    return build_stock_concept_payload(blocks, code_name)
 
 
 def build_stock_concept_payload(

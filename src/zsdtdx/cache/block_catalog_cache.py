@@ -2,7 +2,7 @@
 模块：`cache/block_catalog_cache.py`。
 
 职责：
-1. 按原始文件的6小时生命周期保存六类公开目录、地区内部路由、成分和股票归属。不含补充成分。
+1. 按原始文件的6小时生命周期保存六类公开目录、地区内部路由、成分和股票归属。股票归属包含融资融券补充成分。
 2. 提供原子写入与结构校验，供三个板块公开接口共用。
 3. 保存地区名称表，以及股票归属接口按需补齐的地区归属；公开名单仍为六类。
 
@@ -30,14 +30,16 @@ from zsdtdx.parser.block_index_catalog import (
     parse_block_index_catalog,
 )
 from zsdtdx.parser.infoharbor_block import (
+    MARGIN_FINANCING_BLOCK_NAME,
     build_stock_concept_payload,
+    parse_margin_financing_block,
     prepare_concept_blocks_from_parsed,
     read_zip_entry,
 )
 from zsdtdx.parser.stock_regions import stock_region_targets
 from zsdtdx.parser.tdxstat import parse_region_map_from_tdxzs
 
-BLOCK_CATALOG_CACHE_VERSION = 10
+BLOCK_CATALOG_CACHE_VERSION = 11
 BLOCK_CATALOG_CACHE_FILENAME = "block_catalog.pkl"
 
 
@@ -56,6 +58,7 @@ def build_block_catalog_snapshot(
             catalog.source_blocks, catalog.full_names
         )
     ]
+    stock_blocks.extend(parse_margin_financing_block(files["zhb.zip"], code_name))
     snapshot = {
         "version": BLOCK_CATALOG_CACHE_VERSION,
         "kind": "block_catalog",
@@ -174,7 +177,11 @@ def validate_block_catalog_snapshot(snapshot):
         ):
             return False
         concept_names = {normalize_block_identity(i) for i in concepts["names"]}
-        if not concept_names <= identities:
+        # 融资融券成分可从 zhb.zip 独立取得，归属允许早于指数目录出现。
+        stock_identities = identities | {
+            block_identity("FG", MARGIN_FINANCING_BLOCK_NAME)
+        }
+        if not concept_names <= stock_identities:
             return False
         for name, blocks in concepts["map"].items():
             if (
@@ -188,7 +195,7 @@ def validate_block_catalog_snapshot(snapshot):
             return False
         for block in stock_blocks:
             identity = block_identity(block["kind"], block["name"])
-            if identity not in identities:
+            if identity not in stock_identities:
                 return False
             if block["block_code"] and not re.fullmatch(
                 r"88\d{4}", block["block_code"]

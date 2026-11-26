@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import io
 import pickle
+import struct
 import time
 import zipfile
 
@@ -150,6 +151,106 @@ def test_partial_files_return_uncached_classified_membership(tmp_path):
     payload = client.get_stock_concepts()
     assert payload["map"]["平安银行"] == [("指数成分", "独立指数")]
     assert not block_catalog_cache_path(tmp_path).exists()
+
+
+@pytest.mark.parametrize("has_infoharbor", [True, False])
+def test_margin_financing_from_shared_zip(tmp_path, has_infoharbor):
+    """完整缓存和缺文件回退都只补融资融券，并按市场前缀匹配股票码表。"""
+    files = _files()
+    if not has_infoharbor:
+        files["infoharbor_block.dat"] = b""
+    buffer = io.BytesIO(files["zhb.zip"])
+    with zipfile.ZipFile(buffer, "r") as archive:
+        entries = {name: archive.read(name) for name in archive.namelist()}
+    entries["spblock.dat"] = (
+        "#中证500\n0000001\n#融资融券\n1600000\n1600000\n0600000\n"
+        "1510050\n1603361\n2920000\n#专精特新\n0000001\n"
+    ).encode("gbk")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+    files["zhb.zip"] = buffer.getvalue()
+    client = _client(tmp_path)
+    downloads = []
+
+    def download(name):
+        downloads.append(name)
+        return files[name]
+
+    client._download_named_hq_file = download
+    client.get_stock_code_name_map = lambda: {
+        "sz.000001": "平安银行",
+        "sh.600000": "浦发银行",
+        "bj.920000": "安徽凤凰",
+    }
+    concepts = client.get_stock_concepts()
+    financing = ("风格", "融资融券")
+    assert concepts["names"].count(financing) == 1
+    assert not {"中证500", "专精特新"} & {name for _, name in concepts["names"]}
+    assert {
+        name for name, blocks in concepts["map"].items() if financing in blocks
+    } == {
+        "浦发银行",
+        "安徽凤凰",
+    }
+    assert downloads == ["infoharbor_block.dat", "tdxhy.cfg", "zhb.zip"]
+    assert block_catalog_cache_path(tmp_path).exists() == has_infoharbor
+    if has_infoharbor:
+        cached = _client(tmp_path)
+        cached._download_named_hq_file = lambda *args: pytest.fail(
+            "读取已有缓存时重复下载"
+        )
+        assert cached.get_stock_concepts() == concepts
+        assert financing not in cached.get_block_names()
+
+
+@pytest.mark.parametrize("fault", ["坏压缩数据", "未知压缩方法"])
+def test_unreadable_margin_financing_member_preserves_shared_cache(tmp_path, fault):
+    """单个补充成员不可用时，其它板块归属、目录和指数路由仍可读取。"""
+    files = _files()
+    buffer = io.BytesIO()
+    member = "spblock.dat"
+    with (
+        zipfile.ZipFile(io.BytesIO(files["zhb.zip"])) as source,
+        zipfile.ZipFile(buffer, "w") as archive,
+    ):
+        for name in ("tdxzs.cfg", "tdxzs3.cfg"):
+            archive.writestr(name, source.read(name))
+        archive.writestr(
+            member, "#融资融券\n0000001\n".encode("gbk"), zipfile.ZIP_DEFLATED
+        )
+        offset = archive.getinfo(member).header_offset
+    corrupted = bytearray(buffer.getvalue())
+    if fault == "坏压缩数据":
+        name_size, extra_size = struct.unpack_from("<HH", corrupted, offset + 26)
+        # DEFLATE 首字节的压缩块类型 3 属于保留值。
+        corrupted[offset + 30 + name_size + extra_size] = 0b111
+    else:
+        # 补充成分最后写入，本地文件头和中央目录都改成不支持的压缩方法。
+        last_entry = corrupted.rindex(b"PK\x01\x02")
+        struct.pack_into("<H", corrupted, offset + 8, 99)
+        struct.pack_into("<H", corrupted, last_entry + 10, 99)
+    files["zhb.zip"] = bytes(corrupted)
+
+    client = _client(tmp_path)
+    client._download_named_hq_file = files.__getitem__
+    expected = _client(None)
+    concepts = client.get_stock_concepts()
+    assert concepts == expected.get_stock_concepts()
+    assert client.get_block_names() == expected.get_block_names()
+    tasks = client.prepare_block_kline_tasks(
+        [
+            BlockKlineTask(
+                ("通达信基础行业", "元器件"), "d", "2026-10-01", "2026-10-30"
+            ).to_dict()
+        ]
+    )
+    assert tasks[0]["_index_route_code"] == "880492"
+    assert (
+        load_block_catalog_snapshot(tmp_path, name_scope="{}")["stock_concepts"]
+        == concepts
+    )
 
 
 def test_yesterday_raw_files_within_six_hours_reused(monkeypatch, tmp_path):
