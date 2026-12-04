@@ -16,6 +16,7 @@ import zipfile
 
 import pytest
 
+from zsdtdx import simple_api
 from zsdtdx.cache.block_catalog_cache import (
     block_catalog_cache_path,
     load_block_catalog_snapshot,
@@ -152,6 +153,78 @@ def test_failed_region_query_keeps_other_blocks_and_retries(tmp_path, failure):
     assert any(row[:2] == ("stock_concepts", "regions") for row in client.failures)
     client.get_finance_info_batch_map = original
     assert ("地区", "深圳板块") in client.get_stock_concepts()["names"]
+
+
+def test_opt_in_preserves_regions_on_missing_finance_rows_and_retries(
+    tmp_path, monkeypatch
+):
+    """输入单股缺行的财务回包；输出其余地区和缺行代码；边界：部分地区不污染缓存，默认模式仍拒绝缺行。"""
+    client = _client(tmp_path)
+    del client.get_finance_info_batch_map
+    client.std_pool = object()
+    missing = {"600000"}
+
+    def reply(_pool, method, codes, **options):
+        """输入财务请求；输出省略缺行股的模拟回包；边界：有效零码照常返回。"""
+        assert method == "get_finance_info_batch"
+        assert options == {"_host_group": "szshbj"}
+        regions = {"000001": 18, "600000": 1, "920001": 18, "000002": 0}
+        return [
+            {"code": code, "_region_code": regions.get(code, 999)}
+            for _, code in codes
+            if code not in missing
+        ]
+
+    client._pool_call_allow_none = reply
+    monkeypatch.setattr(
+        simple_api, "call_with_main_client", lambda call, **_: call(client)
+    )
+    partial = simple_api.get_stock_concepts(allow_missing_regions=True)
+    assert partial["missing_region_codes"] == ("sh.600000",)
+    assert ("地区", "深圳板块") in partial["map"]["平安银行"]
+    assert "浦发银行" not in partial["map"]
+    assert client._block_catalog_snapshot["stock_regions"] is None
+    assert (
+        load_block_catalog_snapshot(tmp_path, name_scope="{}")["stock_regions"] is None
+    )
+
+    strict = simple_api.get_stock_concepts()
+    assert "missing_region_codes" not in strict
+    assert all(kind != "地区" for kind, _ in strict["names"])
+    assert any(row[:2] == ("finance_info_batch", "finance") for row in client.failures)
+
+    missing.clear()
+    complete = simple_api.get_stock_concepts(allow_missing_regions=True)
+    assert complete["missing_region_codes"] == ()
+    assert complete["map"]["浦发银行"] == [("地区", "上海板块")]
+    assert load_block_catalog_snapshot(tmp_path, name_scope="{}")["stock_regions"]
+    client._pool_call_allow_none = lambda *args, **kwargs: pytest.fail(
+        "不应重复查询地区"
+    )
+    assert simple_api.get_stock_concepts(allow_missing_regions=True) == complete
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        None,
+        {},
+        [None],
+        [{"code": "888888"}],
+        [{"code": "000001", "parse_error": "格式错误"}],
+        [{"code": "000001"}, {"code": "000001"}],
+    ],
+)
+def test_opt_in_still_rejects_invalid_finance_responses(tmp_path, response):
+    """输入无响应或非法回包；输出地区失败和原有概念；边界：缺行容错不接受异常回包。"""
+    client = _client(tmp_path)
+    del client.get_finance_info_batch_map
+    client.std_pool = object()
+    client._pool_call_allow_none = lambda *args, **kwargs: response
+    payload = client.get_stock_concepts(allow_missing_regions=True)
+    assert "missing_region_codes" not in payload
+    assert ("概念", "深圳板块") in payload["map"]["平安银行"]
+    assert any(row[:2] == ("finance_info_batch", "finance") for row in client.failures)
 
 
 def test_partial_named_files_still_return_regions_without_persisting(tmp_path):

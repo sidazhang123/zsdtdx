@@ -165,7 +165,7 @@ def get_stock_code_name() -> Dict[str, str]:
     )
 
 
-def get_stock_concepts() -> Dict[str, Any]:
+def get_stock_concepts(*, allow_missing_regions: bool = False) -> Dict[str, Any]:
     """获取股票所属板块（成分归属，不是板块指数名单）。
 
     调用前置约定:
@@ -174,7 +174,7 @@ def get_stock_concepts() -> Dict[str, Any]:
       可请求 K 线的板块指数名请用 `get_block_names`。
 
     输入:
-    - 无。标准行情主机取配置 `hosts.standard.szshbj` 与 `hosts.standard.szsh_only`。
+    - `allow_missing_regions`：允许仅跳过地区财务缺行的股票。标准行情主机取配置 `hosts.standard.szshbj` 与 `hosts.standard.szsh_only`。
       `infoharbor_block.dat` 提供概念、风格、指数；
       `tdxhy.cfg` 提供股票的通达信行业码；
       `zhb.zip` 内的 `tdxzs.cfg` 把行业码换成钢铁、煤炭、水泥等行业板块名；
@@ -192,6 +192,7 @@ def get_stock_concepts() -> Dict[str, Any]:
     - 地区以（"地区", "深圳板块"）等二元组返回，成功查询随完整缓存复用；沿用 stock_stat 的 finance_batch_size / finance_workers。
       港股通不请求标准行情财务；零码和未知地区码不猜测。查询失败保留其它分类并记录运行时失败，下次调用重试。
       get_block_names 不返回地区；板块 K 线可显式传入地区身份，且不增加财务查询。
+    - 开启缺行容错后，有效命名源与地区查询成功时返回 `missing_region_codes`，为带市场前缀的缺行代码元组。缺行结果不写完整缓存。
 
     调用示例:
     ```python
@@ -205,7 +206,9 @@ def get_stock_concepts() -> Dict[str, Any]:
     ```
     """
     return call_with_main_client(
-        lambda client: client.get_stock_concepts(),
+        lambda client: client.get_stock_concepts(
+            allow_missing_regions=allow_missing_regions
+        ),
         caller_name="get_stock_concepts",
     )
 

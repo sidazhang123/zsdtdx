@@ -1,3 +1,7 @@
+## v3.0.14 - 2026-12-04
+
+- `get_stock_concepts(allow_missing_regions=True)` 允许地区财务批次漏回个别股票，保留有效的归属并提供缺行股票代码。部分结果不写入完整地区缓存，默认调用保留严格对账。
+
 ## v3.0.13 - 2026-11-26
 
 - `get_stock_concepts()` 从现有 `zhb.zip` 的 `spblock.dat` 补充「风格 / 融资融券」成分，仅纳入 `get_stock_code_name()` 码表内的股票。

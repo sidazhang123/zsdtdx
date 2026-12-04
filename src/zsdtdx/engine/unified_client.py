@@ -5430,26 +5430,37 @@ class UnifiedTdxClient:
             )
         return routed
 
-    def _fetch_stock_regions(self, code_name, region_names):
-        """按当前股票码表批查 DY；失败交由调用方容错，不将残缺归属缓存为成功。"""
+    def _fetch_stock_regions(self, code_name, region_names, *, allow_missing=False):
+        """输入码表、地区名和缺行策略；输出按股地区归属与缺行代码；边界：有效零码不计为缺行。"""
         targets = stock_region_targets(code_name)
         if not region_names or not targets:
-            return {}
+            return {}, ()
         cfg = getattr(self, "config", {}).get("stock_stat", {}) or {}
         batch_size = min(
             max(1, int(cfg.get("finance_batch_size", MAX_FINANCE_INFO_BATCH))),
             MAX_FINANCE_INFO_BATCH,
         )
         workers = min(max(1, int(cfg.get("finance_workers", 4))), 8)
-        finance_map = self.get_finance_info_batch_map(
-            list(targets.values()), batch_size, workers
+        args = (list(targets.values()), batch_size, workers)
+        if not allow_missing:
+            finance_map = self.get_finance_info_batch_map(*args)
+            return build_stock_region_map(targets, finance_map, region_names), ()
+        finance_map = self.get_finance_info_batch_map(*args, allow_missing=True)
+        available = {}
+        missing = []
+        for key, target in targets.items():
+            if target[1] not in finance_map:
+                missing.append(key)
+                continue
+            available[key] = target
+        return build_stock_region_map(available, finance_map, region_names), tuple(
+            sorted(missing)
         )
-        return build_stock_region_map(targets, finance_map, region_names)
 
-    def _ensure_stock_regions(self, snapshot):
-        """仅股票归属接口按需补齐地区；线程及进程间复用同源六小时缓存。"""
+    def _ensure_stock_regions(self, snapshot, *, allow_missing=False):
+        """输入板块快照和缺行策略；输出地区归属与缺行代码；边界：仅完整结果缓存六小时。"""
         if snapshot["stock_regions"] is not None:
-            return snapshot["stock_regions"]
+            return snapshot["stock_regions"], ()
         cache_dir = self._block_file_cache_dir()
         guard = (
             cache_refresh_lock(cache_dir, "block_catalog")
@@ -5466,10 +5477,14 @@ class UnifiedTdxClient:
                 )
                 if disk is not None and disk["stock_regions"] is not None:
                     snapshot["stock_regions"] = disk["stock_regions"]
-                    return snapshot["stock_regions"]
-            regions = self._fetch_stock_regions(
-                snapshot["code_name"], snapshot["region_names"]
+                    return snapshot["stock_regions"], ()
+            regions, missing = self._fetch_stock_regions(
+                snapshot["code_name"],
+                snapshot["region_names"],
+                allow_missing=allow_missing,
             )
+            if missing:
+                return regions, missing
             snapshot["stock_regions"] = regions
             if cache_dir is not None and block_catalog_snapshot_matches(
                 snapshot, name_scope=snapshot["name_scope"]
@@ -5478,17 +5493,20 @@ class UnifiedTdxClient:
                     save_block_catalog_snapshot(snapshot, cache_dir)
                 except OSError as exc:
                     self._record_block_cache_failure("derived_write_failed", exc)
-            return regions
+            return regions, ()
 
-    def get_stock_concepts(self) -> Dict[str, Any]:
+    def get_stock_concepts(
+        self, *, allow_missing_regions: bool = False
+    ) -> Dict[str, Any]:
         """
-        输入无，输出 `{names, map}`；板块来自标准行情命名文件，名称来自建图时有效码表。
+        输出股票板块归属；板块来自标准行情命名文件，名称来自建图时有效码表。
 
         输入：
-        1. 无。主机使用配置里的标准行情地址。
+        1. allow_missing_regions: 是否保留地区财务缺行时其余股票的地区。主机使用配置里的标准行情地址。
         输出：
         1. names: 有成分代码的板块名列表。
         2. map: 股票名称到所属板块名列表。
+        3. 开启缺行容错时，有效命名源与地区查询成功后包含 `missing_region_codes`，值为带市场前缀的缺行代码元组。
         用途：
         1. 下载概念板块、基础行业和研究行业，再用当日码表把代码换成名称。
         边界条件：
@@ -5530,10 +5548,14 @@ class UnifiedTdxClient:
                     payload = snapshot["stock_concepts"]
                     code_name = snapshot["code_name"]
                 try:
-                    regions = (
-                        self._ensure_stock_regions(snapshot)
+                    regions, missing = (
+                        self._ensure_stock_regions(
+                            snapshot, allow_missing=allow_missing_regions
+                        )
                         if snapshot is not None
-                        else self._fetch_stock_regions(code_name, region_names)
+                        else self._fetch_stock_regions(
+                            code_name, region_names, allow_missing=allow_missing_regions
+                        )
                     )
                 except Exception as exc:
                     try:
@@ -5542,8 +5564,11 @@ class UnifiedTdxClient:
                         )
                     except Exception:
                         log.error("[stock_concepts] 地区查询失败: %s", exc)
-                    regions = {}
-                return merge_stock_regions(payload, code_name, regions)
+                    return merge_stock_regions(payload, code_name, {})
+                result = merge_stock_regions(payload, code_name, regions)
+                if allow_missing_regions and snapshot is not None:
+                    result["missing_region_codes"] = missing
+                return result
             finally:
                 self._block_pending_code_name = None
                 self._block_partial_named_files = {}
@@ -6322,12 +6347,14 @@ class UnifiedTdxClient:
         codes: List[Tuple[int, str]],
         batch_size: int,
         workers: int,
+        *,
+        allow_missing: bool = False,
     ) -> Dict[str, Dict[str, Any]]:
         """
-        输入股票列表、批量与线程数，输出 code 到 0010 财务行的映射。
+        输入股票列表、批量、线程数与缺行策略，输出 code 到 0010 财务行的映射。
 
         用途：以有上限的线程并发拉取财务批次，不使用多进程。
-        边界：线程数限制为 1..8；None、解析失败或代码集不完整均抛错。
+        边界：线程数限制为 1..8；允许缺行时仍拒绝重复、未请求的代码及无效回包。
         """
         if not codes:
             return {}
@@ -6365,7 +6392,8 @@ class UnifiedTdxClient:
             actual = set(actual_codes)
             if (
                 len(actual_codes) != len(actual)
-                or actual != expected
+                or not actual <= expected
+                or (not allow_missing and actual != expected)
                 or any(len(code) != 6 or not code.isdigit() for code in actual_codes)
             ):
                 missing = sorted(expected - actual)
@@ -6396,7 +6424,7 @@ class UnifiedTdxClient:
         finance_map: Dict[str, Dict[str, Any]] = {}
         for _offset, finance_rows in sorted(fetched, key=lambda item: item[0]):
             for row in finance_rows:
-                finance_map[str(row["code"])] = row
+                finance_map[str(row["code"]).strip()] = row
         return finance_map
 
     def get_future_latest_price(
