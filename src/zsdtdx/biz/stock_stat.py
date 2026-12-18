@@ -38,6 +38,7 @@ from zsdtdx.parser.tdxstat import (
     parse_tdxstat_cfg,
     read_zhb_stat_payload,
 )
+from zsdtdx.util.helper import std_stock_market
 
 if TYPE_CHECKING:
     from zsdtdx.engine.unified_client import UnifiedTdxClient
@@ -341,20 +342,10 @@ def is_stock_stat_row(market: int, code: str) -> bool:
     输入：市场号、代码。
     输出：是否纳入全市场股票集合。
     用途：过滤板块/指数占位。
-    边界：粗分代码形态，不读码表。
+    边界：按股票码表的两位前缀规则核对来源市场，不加载码表。
     """
-    c = str(code).strip()
-    if len(c) != 6 or not c.isdigit():
-        return False
-    if c.startswith(("399", "880")) or c in {"999999", "999998", "999997"}:
-        return False
-    if market == 0:
-        return c.startswith(("000", "001", "002", "003", "300", "301"))
-    if market == 1:
-        return c.startswith(("60", "68"))
-    if market == 2:
-        return c.startswith(("43", "83", "87", "88", "92"))
-    return False
+    stock_market = std_stock_market(code)
+    return stock_market is not None and stock_market == market
 
 
 def _empty_stock_stat_quote_df() -> pd.DataFrame:

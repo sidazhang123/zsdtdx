@@ -366,6 +366,23 @@ def normalize_task_time_window(start_time: Any, end_time: Any) -> tuple[str, str
     )
 
 
+def std_stock_market(code: str) -> Optional[int]:
+    """按六位纯数字股票代码的前两位推断标准市场号，非股票号段返回 None。
+
+    仅用于股票范围判断。处理码表或行情行时还须核对来源市场，避免将沪市指数当成深市股票。
+    """
+    code = str(code).strip()
+    if len(code) != 6 or not code.isascii() or not code.isdigit():
+        return None
+    if code.startswith(TDXParams.STOCK_PREFIX_SZ):
+        return TDXParams.MARKET_SZ
+    if code.startswith(TDXParams.STOCK_PREFIX_SH):
+        return TDXParams.MARKET_SH
+    if code.startswith(TDXParams.BEIJING_CODE_PREFIXES):
+        return TDXParams.MARKET_BJ
+    return None
+
+
 # 主连/次连/加权：品种 + L + 数字，如 CUL8 / ALL8 / L-FL8。
 FUTURE_CONTINUOUS_CODE_RE = re.compile(r"^([A-Z]+(?:-[A-Z]+)*)L\d+$")
 # 合约月份：品种 + 3~4 位年月（YYMM / YMM），如 CU2603、TA605。

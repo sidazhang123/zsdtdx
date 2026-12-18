@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import sys
 import time
 from collections import defaultdict
@@ -38,9 +37,6 @@ WORKERS = 12
 PAGE_COUNT = 800
 LIST_PAGE = 1600
 ANCHOR_CODE = (1, "600000")
-STOCK_CODE_RE = re.compile(
-    r"^(000|001|002|003|300|301|600|601|603|605|688)\d{3}$"
-)
 FORCE_STOCKS: List[Tuple[int, str]] = [
     (1, "600000"),
     (0, "000001"),
@@ -56,19 +52,8 @@ FORCE_STOCKS: List[Tuple[int, str]] = [
     (1, "603159"),
     (1, "688001"),
 ]
-PREFIX_QUOTA = {
-    "000": 16,
-    "001": 4,
-    "002": 14,
-    "003": 4,
-    "300": 12,
-    "301": 6,
-    "600": 16,
-    "601": 10,
-    "603": 8,
-    "605": 4,
-    "688": 6,
-}
+# 按板块分配百只样本，固定对照股也占本组名额。
+PREFIX_QUOTA = {"00": 38, "30": 18, "60": 38, "68": 6}
 
 
 def _load_std_hosts() -> List[Tuple[str, int]]:
@@ -86,22 +71,6 @@ def _load_std_hosts() -> List[Tuple[str, int]]:
         host, port = text.rsplit(":", 1)
         out.append((host.strip(), int(port)))
     return out
-
-
-def _market_of(code: str) -> int:
-    """按代码前缀判定标准行情市场号。"""
-    return 1 if code.startswith(("6", "9")) else 0
-
-
-def _is_ashare_stock(code: str, name: str) -> bool:
-    """过滤指数、退市占位，只保留深沪 A 股代码。"""
-    if not STOCK_CODE_RE.match(code):
-        return False
-    if "退" in (name or ""):
-        return False
-    if code.startswith("000") and _market_of(code) == 1:
-        return False
-    return True
 
 
 def _connect_first(hosts: Sequence[Tuple[str, int]]):
@@ -142,55 +111,39 @@ def _iter_security_list(api: Any, market: int) -> List[Dict[str, Any]]:
 
 
 def _pick_stocks(api: Any, n: int = STOCK_N) -> List[Tuple[int, str]]:
-    """从深沪码表分层抽取 n 只股票，并强制纳入对照样本。"""
-    pooled: Dict[str, List[str]] = defaultdict(list)
-    seen: Set[str] = set()
+    """从深沪码表分层抽取至多 n 只股票，保留对照股并覆盖各组首尾代码。"""
+    from zsdtdx.util.helper import std_stock_market
+
+    picked = list(dict.fromkeys(FORCE_STOCKS))
+    used = set(picked)
+    pooled: Dict[str, Set[Tuple[int, str]]] = defaultdict(set)
     for market in (0, 1):
         for rec in _iter_security_list(api, market):
             code = str(rec.get("code") or "").strip().rstrip("\x00")
             name = str(rec.get("name") or "")
-            if code in seen or not _is_ashare_stock(code, name):
+            if "退" in name or std_stock_market(code) != market:
                 continue
-            if _market_of(code) != int(market):
-                continue
-            seen.add(code)
-            pooled[code[:3]].append(code)
-
-    picked: List[Tuple[int, str]] = []
-    used: Set[str] = set()
-    for market, code in FORCE_STOCKS:
-        if code in used:
-            continue
-        picked.append((market, code))
-        used.add(code)
+            if (market, code) not in used:
+                pooled[code[:2]].add((market, code))
 
     for prefix, quota in PREFIX_QUOTA.items():
-        codes = sorted(pooled.get(prefix) or [])
-        if not codes:
+        candidates = sorted(pooled[prefix])
+        fixed = sum(code.startswith(prefix) for _, code in picked)
+        need = min(quota - fixed, len(candidates))
+        if need <= 0:
             continue
-        need = max(0, quota)
-        stride = max(1, len(codes) // max(need, 1))
-        idx = 0
-        got = 0
-        while got < need and idx < len(codes):
-            code = codes[idx]
-            idx += stride
-            if code in used:
-                continue
-            picked.append((_market_of(code), code))
-            used.add(code)
-            got += 1
-            if len(picked) >= n:
-                return picked[:n]
+        # 取到组尾，避免新启用的高位号段因整除步长被跳过。
+        last = len(candidates) - 1
+        for i in range(need):
+            idx = i * last // (need - 1) if need > 1 else last
+            picked.append(candidates[idx])
 
-    for prefix in sorted(pooled):
-        for code in pooled[prefix]:
-            if code in used:
-                continue
-            picked.append((_market_of(code), code))
-            used.add(code)
+    if len(picked) < n:
+        used = set(picked)
+        for prefix in sorted(pooled):
+            picked.extend(sorted(pooled[prefix] - used)[: n - len(picked)])
             if len(picked) >= n:
-                return picked[:n]
+                break
     return picked[:n]
 
 

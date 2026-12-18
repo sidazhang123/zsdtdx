@@ -35,6 +35,7 @@ from zsdtdx.parser.get_security_quotes import GetSecurityQuotesCmd
 from zsdtdx.parser.get_transaction_data import GetTransactionData
 from zsdtdx.parser.get_xdxr_info import GetXdXrInfo
 from zsdtdx.parser.setup_commands import SetupCmd1, SetupCmd2, SetupCmd3
+from zsdtdx.util.helper import std_stock_market
 
 
 class TdxHq_API(BaseSocketClient):
@@ -498,38 +499,25 @@ class TdxHq_API(BaseSocketClient):
         """
 
         def __select_market_code(code):
-            """
-            输入：
-            1. code: 输入参数，约束以协议定义与函数实现为准。
-            输出：
-            1. 返回值语义由函数实现定义；无返回时为 `None`。
-            用途：
-            1. 执行 `__select_market_code` 对应的协议处理、数据解析或调用适配逻辑。
-            边界条件：
-            1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-            """
+            """按纯代码返回标准市场号，股票优先，其他证券沿用原市场规则。"""
             code = str(code)
-            if code[0] in ["5", "6", "9"] or code[:3] in [
-                "009",
-                "126",
-                "110",
-                "201",
-                "202",
-                "203",
-                "204",
-            ]:
-                return 1
-            return 0
+            stock_market = std_stock_market(code)
+            if stock_market is not None:
+                return stock_market
+            if code.startswith(
+                ("5", "6", "9", "126", "110", "201", "202", "203", "204")
+            ):
+                return TDXParams.MARKET_SH
+            return TDXParams.MARKET_SZ
 
         # https://github.com/rainx/zsdtdx/issues/33
-        # 0 - 深圳， 1 - 上海
-
+        market = __select_market_code(code)
         pages = []
         page_size = int(TDXParams.MAX_KLINE_COUNT)
         for page_index in range(10):
             page = self.get_security_bars(
                 TDXParams.KLINE_TYPE_DAILY,
-                __select_market_code(code),
+                market,
                 code,
                 page_index * page_size,
                 page_size,

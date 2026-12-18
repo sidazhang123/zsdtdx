@@ -80,7 +80,7 @@ from zsdtdx.parser.stock_regions import (
     stock_region_targets,
 )
 from zsdtdx.parser.tdxstat import parse_region_map_from_tdxzs
-from zsdtdx.util.helper import parse_future_symbol
+from zsdtdx.util.helper import parse_future_symbol, std_stock_market
 from zsdtdx.util.errors import CompanyInfoFetchError
 from zsdtdx.util.log import log
 
@@ -3888,17 +3888,11 @@ class UnifiedTdxClient:
 
     def _is_beijing_stock_code(self, code: str) -> bool:
         """输入代码，输出是否北交所股票；按 92 前缀且 6 位过滤。"""
-        prefixes = TDXParams.BEIJING_CODE_PREFIXES
-        code = str(code)
-        return any(code.startswith(prefix) and len(code) == 6 for prefix in prefixes)
+        return std_stock_market(code) == TDXParams.MARKET_BJ
 
     def _is_listed_std_stock(self, market: int, code: str) -> bool:
         """输入标准市场与代码，输出是否纳入个股清单。"""
-        if int(market) in (0, 1):
-            return self._is_a_share_std(market, code)
-        if int(market) == 2:
-            return self._is_beijing_stock_code(code)
-        return False
+        return std_stock_market(code) == int(market)
 
     @staticmethod
     def _is_index_name_candidate(name: str, context: str = "") -> bool:
@@ -3966,15 +3960,10 @@ class UnifiedTdxClient:
         return None
 
     def _is_a_share_std(self, market: int, code: str) -> bool:
-        """输入标准市场与代码，输出是否 A 股；用于股票口径过滤；未配置前缀则不纳入。"""
-        code = str(code)
-        if market == 0:
-            prefixes = TDXParams.STOCK_PREFIX_SZ
-        elif market == 1:
-            prefixes = TDXParams.STOCK_PREFIX_SH
-        else:
-            return False
-        return any(code.startswith(prefix) for prefix in prefixes)
+        """输入标准市场与代码，输出是否为该市场的沪深 A 股，不含北交所。"""
+        return market in (TDXParams.MARKET_SZ, TDXParams.MARKET_SH) and (
+            std_stock_market(code) == market
+        )
 
     def _etf_name_compact(self, name: str) -> str:
         """输入原始名称，输出去掉全部空白后的名称；用于 ETF 名称匹配。"""

@@ -69,11 +69,10 @@ class TDXParams:
     # 标准行情码表单条 37 字节（名称字段 16 字节 GBK）
     SECURITY_LIST_RECORD_SIZE = 37
 
-    # 北京股票代码前缀（标准行情 market=2）
+    # 标准行情股票按前两位识别，不枚举各板块后续启用的第三位。
     BEIJING_CODE_PREFIXES = ("92",)
-    # 深圳 / 上海 A 股代码前缀
-    STOCK_PREFIX_SZ = ("000", "001", "002", "003", "300", "301", "302")
-    STOCK_PREFIX_SH = ("600", "601", "603", "605", "688", "689")
+    STOCK_PREFIX_SZ = ("00", "30")
+    STOCK_PREFIX_SH = ("60", "68")
     # 纳入商品期货的扩展市场名称
     FUTURE_MARKET_NAMES = ("郑州商品", "大连商品", "上海期货", "广州期货")
     # 扩展行情港股通市场名（抓包 0x2422；不含香港主板）
