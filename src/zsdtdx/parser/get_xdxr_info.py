@@ -35,6 +35,7 @@ XDXR_CATEGORY_MAPPING = {
     12: "非流通股缩股",
     13: "送认购权证",
     14: "送认沽权证",
+    15: "转增股本",
 }
 
 
@@ -60,8 +61,8 @@ class GetXdXrInfo(BaseParser):
     def parseResponse(self, body_buf):
         """解析除权回包，按原顺序返回事件列表，缺少完整头部时返回空列表。
 
-        股本及增发数量以万股为单位，发行价为元/股。保留协议单精度，
-        事件不适用的字段填 None。
+        股本及增发数量以万股为单位，发行价为元/股，送转数按每十股计。
+        保留协议单精度，事件不适用的字段填 None。
         """
         if len(body_buf) < 11:
             return []
@@ -91,7 +92,11 @@ class GetXdXrInfo(BaseParser):
                 suogu = third
             elif category in (13, 14):
                 xingquanjia, fenshu = first, third
-            else:
+            elif category == 15:
+                # 每十股转增数。实际股本可能另有同日的类别 9 记录。
+                songzhuangu = third
+            elif category in (2, 3, 5, 7, 8, 9, 10):
+                # 仅已确认的类别提供股本，类别 4 和未知类别保留事件信息。
                 panqianliutong, qianzongguben = first, second
                 panhouliutong, houzongguben = third, fourth
 

@@ -78,3 +78,74 @@ def test_other_event_types_keep_their_own_fields():
         for k in (*_CAPITAL, "issue_price", "issue_shares_wan")
     )
     assert _parse() == []
+
+
+@pytest.mark.parametrize(
+    "date, capital, transfer, shares, per_ten",
+    [
+        (
+            20181228,
+            "00e8fd4700e8fd478096404880964048",
+            "0000000000000000a470a54000000000",
+            197210,
+            5.17,
+        ),
+        (
+            20251229,
+            "e1950147c5211e47a6bf1047c5219e47",
+            "00000000000000000000204100000000",
+            37055.6484375,
+            10,
+        ),
+    ],
+)
+def test_transfer_does_not_overwrite_same_day_capital(
+    date, capital, transfer, shares, per_ten
+):
+    """重放抚顺特钢和张家界的同日 9、15，转增比例不能成为最新流通股本。"""
+    rows = _parse(
+        (date, 9, bytes.fromhex(capital)), (date, 15, bytes.fromhex(transfer))
+    )
+    assert [r["category"] for r in rows] == [9, 15]
+    assert [r["panhouliutong"] for r in rows if r["panhouliutong"] is not None] == [
+        shares
+    ]
+    assert rows[0]["songzhuangu"] is None
+    assert rows[1]["name"] == "转增股本"
+    assert rows[1]["songzhuangu"] == pytest.approx(per_ten)
+    assert all(rows[1][k] is None for k in _CAPITAL)
+
+
+def test_standalone_transfer_keeps_ratio_without_a_capital_snapshot():
+    """600817 的转增与实际股本变动相隔一天，单独返回时也须保留每十股转增数。"""
+    (row,) = _parse((20120730, 15, bytes.fromhex("00000000000000000000204000000000")))
+    assert row["songzhuangu"] == 2.5
+    assert all(
+        row[k] is None
+        for k in (*_CAPITAL, "issue_price", "issue_shares_wan", "suogu", "fenhong")
+    )
+
+
+@pytest.mark.parametrize("category", [2, 3, 5, 7, 8, 9, 10])
+def test_verified_capital_categories_keep_all_four_values(category):
+    """每个股本类别使用四个可区分的数值，保留合法零及原字段次序。"""
+    values = (0, 1234.5, 789.25, 1320)
+    (row,) = _parse((20260101, category, struct.pack("<4f", *values)))
+    assert tuple(row[k] for k in _CAPITAL) == values
+    assert row["songzhuangu"] is None
+
+
+def test_unknown_events_keep_metadata_but_never_invent_share_counts():
+    """沙河股份的全零类别 4 与未定义类别都保留事件，后续记录仍能正常解析。"""
+    rows = _parse(
+        (20070630, 4, bytes(16)),
+        (20070701, 255, struct.pack("<4f", 1, 2, 3, 4)),
+        (20070711, 1, struct.pack("<4f", 0.06, 0, 0, 0)),
+    )
+    assert [(r["month"], r["day"], r["category"]) for r in rows] == [
+        (6, 30, 4),
+        (7, 1, 255),
+        (7, 11, 1),
+    ]
+    assert all(row[k] is None for row in rows[:2] for k in _CAPITAL)
+    assert rows[2]["fenhong"] == pytest.approx(0.06)

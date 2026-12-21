@@ -43,7 +43,11 @@ pip install zsdtdx
 
 `TdxHq_API.get_xdxr_info(market, code)` 返回逐条事件。自 3.0.16 起，类别 6「增发新股」用 `issue_price` 表示元/股、`issue_shares_wan` 表示本次增发的万股数，四个股本字段均为 `None`。其他事件的这两个发行字段均为 `None`。
 
-类别 8「增发新股上市」等股本记录用 `panqianliutong`、`panhouliutong` 表示变动前后流通股本，`qianzongguben`、`houzongguben` 表示变动前后总股本，单位均为万股。协议采用小端 float32，折算到股时可能有舍入误差。计算换手率时应跳过股本缺失的事件，注意数据源可能只提供期末快照。
+自 3.0.17 起，类别 15「转增股本」的 `songzhuangu` 表示每 10 股转增的股数，四个股本字段均为 `None`。同日如有类别 9，两个事件都保留。类别 4 和未识别类别保留日期、类别与名称，股本字段均为 `None`。
+
+仅类别 2、3、5、7、8、9、10 提供股本。`panqianliutong`、`panhouliutong` 表示变动前后流通股本，`qianzongguben`、`houzongguben` 表示变动前后总股本，单位均为万股。协议采用小端 float32，折算到股时可能有舍入误差。
+
+计算历史换手率时，按交易日筛选当日及以前的有效股本记录，取最近一条的 `panhouliutong`。跳过缺失值，检查分母为正，并留意未来日期和仅提供期末快照的情况。避免直接取事件列表末行或用转增比例推算流通股本。参见[类别及实测记录](https://github.com/sidazhang123/zsdtdx/blob/v3.0.17/docs/xdxr_categories_2026-12-21.md)。
 
 ## 运行环境与依赖
 

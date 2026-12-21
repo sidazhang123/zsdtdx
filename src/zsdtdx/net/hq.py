@@ -352,8 +352,9 @@ class TdxHq_API(BaseSocketClient):
     def get_xdxr_info(self, market, code):
         """按市场号和证券代码返回除权及股本事件，未返回记录时为空列表。
 
-        股本单位为万股。类别 6 的 issue_price（元/股）与 issue_shares_wan
-        （万股）描述本次增发，四个变动前后股本字段均为 None。
+        仅类别 2、3、5、7、8、9、10 提供变动前后股本（万股）。
+        类别 6 的 issue_price（元/股）与 issue_shares_wan（万股）描述本次增发。
+        类别 15 的 songzhuangu 为每十股转增数，股本字段均为 None。
         """
         cmd = GetXdXrInfo(self.client, lock=self.lock)
         cmd.setParams(market, code)
