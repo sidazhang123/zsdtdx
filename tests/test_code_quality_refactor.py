@@ -7,6 +7,8 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
+from tests._kline_page import page_from_rows
+from tests.manual.probe_pagination_termination import _probe_index_chunk
 from zsdtdx.util.errors import TdxFunctionCallError
 from zsdtdx.engine.unified_client import UnifiedTdxClient, _DEFAULT_MAX_KLINE_PAGES
 
@@ -177,7 +179,6 @@ def test_enter_passes_presorted_hosts_and_shared_runtime_client_to_inner():
         self._entered_client = None
         self._shared_runtime_client_flag = bool(shared_runtime_client)
         self._presorted_hosts_snapshot = dict(presorted_hosts or {})
-        self._shared_chunk_cache = object()
 
     presorted = {
         "standard": [("120.76.1.198", 7709)],
@@ -227,14 +228,7 @@ def test_index_kline_at_most_one_refresh_per_request():
     client.resolve_index_name = counting_resolve.__get__(client, UnifiedTdxClient)
     client.std_pool = MagicMock()
     client.ex_pool = MagicMock()
-    client._pool_call_allow_none = lambda *args, **kwargs: []
-    client._normalize_index_kline_rows = lambda **kwargs: []
-    client._to_datetime_no_df = UnifiedTdxClient._to_datetime_no_df.__get__(
-        client, UnifiedTdxClient
-    )
-    client._freq_to_category = UnifiedTdxClient._freq_to_category.__get__(
-        client, UnifiedTdxClient
-    )
+    client.std_pool.call.return_value = page_from_rows([])
 
     task = {
         "index_name": "测试指数",
@@ -242,7 +236,8 @@ def test_index_kline_at_most_one_refresh_per_request():
         "start_time": "2020-01-01",
         "end_time": "2020-12-31",
     }
-    client._fetch_index_rows_for_task_with_route_no_df(task, route)
+    _probe_index_chunk(client, [task])
+    assert client.std_pool.call.call_count == 2
     assert refresh_true_count <= 1
 
 
@@ -436,54 +431,7 @@ def test_index_chunk_partition_refresh_at_most_once():
     client.resolve_index_name = counting_resolve.__get__(client, UnifiedTdxClient)
     client.std_pool = MagicMock()
     client.ex_pool = MagicMock()
-    client._to_datetime_no_df = UnifiedTdxClient._to_datetime_no_df.__get__(
-        client, UnifiedTdxClient
-    )
-    client._freq_to_category = UnifiedTdxClient._freq_to_category.__get__(
-        client, UnifiedTdxClient
-    )
-    client._chunk_cache_covers_end_dt = lambda newest, end_dt, freq: False
-    client._ensure_index_chunk_route_valid = lambda partition, route_obj: None
-    client._merge_index_chunk_page_rows = lambda **kwargs: None
-    client._normalize_index_kline_rows = lambda **kwargs: []
-    client._slice_index_rows_for_task = lambda **kwargs: []
-
-    page_calls = {"count": 0}
-
-    def flaky_page(**kwargs):
-        page_calls["count"] += 1
-        if page_calls["count"] == 1:
-            raise RuntimeError("page failed")
-        return []
-
-    client._fetch_index_kline_page_rows_no_df = flaky_page
-
-    class FakePartitionCache:
-        def acquire_partition(self, index_name, freq):
-            return {
-                "cache_rows": [None] * 8,
-                "_n": 0,
-                "oldest_dt": None,
-                "newest_dt": None,
-                "page_start": 0,
-                "fetched_pages": 0,
-            }
-
-        def soft_delete(self, index_name, freq):
-            return None
-
-    client._shared_chunk_cache = FakePartitionCache()
-
-    def fake_merge(page_rows, cache_rows, _n_ref):
-        _n_ref[0] = 1
-        dt_key = client._to_datetime_no_df("2020-06-01")
-        cache_rows[0] = (dt_key, {"datetime": "2020-06-01 15:00:00"})
-        return dt_key, dt_key
-
-    client._merge_chunk_cache_page_rows = fake_merge
-    client._dt_key_for_raw_kline_row = (
-        UnifiedTdxClient._dt_key_for_raw_kline_row.__get__(client, UnifiedTdxClient)
-    )
+    client.std_pool.call.side_effect = [RuntimeError("page failed"), page_from_rows([])]
 
     tasks = [
         {
@@ -499,7 +447,9 @@ def test_index_chunk_partition_refresh_at_most_once():
             "end_time": "2020-06-01",
         },
     ]
-    client.get_index_kline_rows_for_chunk_tasks(tasks=tasks, enable_cache=True)
+    chunk = _probe_index_chunk(client, tasks)
+    assert client.std_pool.call.call_count == 2
+    assert chunk["chunk_hit_tasks"] == 1
     assert refresh_true_count <= 1
 
 

@@ -34,27 +34,23 @@ pip install zsdtdx
 - `destroy_parallel_fetcher`
 - `get_future_kline`
 - `get_company_info`
+- [`get_stock_his_xdxr`](#get_stock_his_xdxr)
 - `get_stock_stat`
 - `get_future_latest_price`
 - `get_runtime_failures`
 - `get_runtime_metadata`
 
-### 底层除权股本事件
-
-`TdxHq_API.get_xdxr_info(market, code)` 返回逐条事件。自 3.0.16 起，类别 6「增发新股」用 `issue_price` 表示元/股、`issue_shares_wan` 表示本次增发的万股数，四个股本字段均为 `None`。其他事件的这两个发行字段均为 `None`。
-
-自 3.0.17 起，类别 15「转增股本」的 `songzhuangu` 表示每 10 股转增的股数，四个股本字段均为 `None`。同日如有类别 9，两个事件都保留。类别 4 和未识别类别保留日期、类别与名称，股本字段均为 `None`。
-
-仅类别 2、3、5、7、8、9、10 提供股本。`panqianliutong`、`panhouliutong` 表示变动前后流通股本，`qianzongguben`、`houzongguben` 表示变动前后总股本，单位均为万股。协议采用小端 float32，折算到股时可能有舍入误差。
-
-计算历史换手率时，按交易日筛选当日及以前的有效股本记录，取最近一条的 `panhouliutong`。跳过缺失值，检查分母为正，并留意未来日期和仅提供期末快照的情况。避免直接取事件列表末行或用转增比例推算流通股本。参见[类别及实测记录](https://github.com/sidazhang123/zsdtdx/blob/v3.0.17/docs/xdxr_categories_2026-12-21.md)。
-
 ## 运行环境与依赖
 
 - Python: `>=3.10`
-- 依赖：`numpy`、`numba`、`pandas`、`PyYAML`、`six`、`psutil`
+- 运行依赖为 `numpy`、`numba`、`pandas`、`PyYAML`、`six`。
+- PyPI 的 wheel 和源码包均不包含测试与手工脚本。运行手工基准请使用项目仓库，执行 `py -m pip install -e ".[benchmark]"` 可安装资源监测所需的 `psutil`。
 
+### 底层调用迁移
 
+股票、指数和板块历史行情分别使用 `get_stock_kline`、`get_index_kline` 和 `get_block_kline`。版面行情使用 `get_stock_stat(quotes_only=True)`。旧行式分片、单连接版面分页及日线测试入口已移出生产包。
+
+原始报文、五档交叉验证、证券数量及合约数量仅供[手工探测脚本](https://github.com/sidazhang123/zsdtdx/blob/v3.0.18/tests/manual/README.md)使用。标准和扩展行情的分时、逐笔、扩展历史区间及扩展报价列表等未接入业务的底层方法已移除。直接导入相关底层方法或 `TDXParams.KLINE_TYPE_*` 的自定义脚本需相应调整。
 
 ## 许可证与来源
 
@@ -103,7 +99,7 @@ index_tasks = [
     IndexKlineTask(index_name="中证1000", freq="d", start_time="2026-03-01", end_time="2026-03-31"),
 ]
 block_tasks = [
-    BlockKlineTask(block_name="芯片", freq="d", start_time="2026-03-01", end_time="2026-03-31"),
+    BlockKlineTask(block_name=("概念", "芯片"), freq="d", start_time="2026-03-01", end_time="2026-03-31"),
 ]
 ```
 
@@ -156,7 +152,7 @@ pool:
 **调用示例:**
 
 ```python
-from zsdtdx import get_client
+from zsdtdx import get_client, get_stock_code_name, get_stock_stat
 
 # 一个 with 中复用同一 client，避免重复建连。
 with get_client():
@@ -706,6 +702,69 @@ with get_client():
 ```
 
 
+
+#### get_stock_his_xdxr
+
+`get_stock_his_xdxr(codes=None)` 批量获取沪深北股票的历史除权除息、分红送转、配股、增发和股本变动。全市场、指定多只和单股查询统一返回扁平的 `list[dict]`。每条事件带有六位股票代码 `code`，同日多条事件按服务端原顺序保留。
+
+```python
+from zsdtdx import get_client, get_stock_his_xdxr
+
+with get_client():
+    market = get_stock_his_xdxr()  # 全市场
+    selected = get_stock_his_xdxr(codes=["000001", "sh.600519", "bj.920001"])
+    single = get_stock_his_xdxr("600399")
+
+# 筛选现金分红
+dividends = [row for row in selected if row["fenhong"] is not None and row["fenhong"] > 0]
+
+# 截止指定日期，每只股票取最近一条有效流通股本记录，同日取最后一条
+latest = {}
+for row in market:
+    shares = row["panhouliutong"]
+    if shares is None or shares <= 0 or row["date"] > "2026-09-30":
+        continue
+    code = row["code"]
+    if code not in latest or row["date"] >= latest[code]["date"]:
+        latest[code] = row
+```
+
+例如，`single` 中 2018-12-28 的两条记录节选如下。
+
+```python
+[
+    {"code": "600399", "date": "2018-12-28", "category": 9, "name": "转配股上市",
+     "panhouliutong": 197210.0, "songzhuangu": None},
+    {"code": "600399", "date": "2018-12-28", "category": 15, "name": "转增股本",
+     "panhouliutong": None, "songzhuangu": 5.170000076293945},
+]
+```
+
+**查询范围**
+
+- 不传 `codes` 或传 `None` 时，使用当日标准码表中的沪深北股票，按市场号和代码排序。不加载扩展码表，不受 `stock_scope` 设置影响。当日码表无法覆盖所有已退市证券。
+- 可传单个六位字符串或字符串序列，支持 `sz.`、`sh.`、`bj.` 前缀。按首次出现顺序去重，直接请求指定代码。输入空序列、非股票号段、市场与代码不符或非字符串元素会报错。
+- 支持直接调用。连续查询时，可在 `with get_client():` 内复用连接。含北交所股票的查询全程使用 `szshbj` 节点，纯深沪查询可以使用两组标准行情地址。
+- 每包最多请求 200 只，按服务端确认的证券组数自动续取。无事件的股票不产生记录，所有股票均无事件时返回 `[]`。分组错位、截断或连接失败且重试耗尽时抛异常，避免返回不完整的结果。
+
+**每条事件固定包含以下 17 个字段**
+
+| 字典键 | 含义 |
+|---|---|
+| `code`、`date` | 六位股票代码和 `YYYY-MM-DD` 事件日期，均为字符串 |
+| `category`、`name` | 协议类别编号（整数）和事件名称（字符串） |
+| `fenhong`、`songzhuangu` | 每十股分红金额（元）和送转股数。类别 1 的送股和转增合计给出，类别 15 单独提供转增股数 |
+| `peigu`、`peigujia` | 每十股配股数和配股价（元/股） |
+| `qianzongguben`、`houzongguben` | 变动前、后的总股本（万股） |
+| `panqianliutong`、`panhouliutong` | 变动前、后的流通股本（万股） |
+| `issue_price`、`issue_shares_wan` | 类别 6 的增发价（元/股）和本次增发数量（万股），上市后的股本另见类别 8 |
+| `suogu`、`xingquanjia`、`fenshu` | 类别 11、12 的扩缩股系数，类别 13、14 的行权价（元/股）和权证份数 |
+
+不适用的数值为 `None`，保留实际零值。仅类别 2、3、5、7、8、9、10 提供变动前后股本。类别 4 和未知类别的数值字段均为 `None`。数值保留协议 float32 精度，换算到股时可能有舍入误差。接口不补齐每日股本，不计算复权因子。
+
+**历史回测注意事项**　服务端可能提前返回未来生效的事件，也可能仅提供期末股本快照。应按截止日期过滤，并区分分红除权日、增发日和上市日。事件日期不能用于推断公告何时可见。
+
+**旧接口迁移**　原 `TdxHq_API.get_xdxr_info(1, "600000")` 已移除。单股改用 `get_stock_his_xdxr("600000")`，每条字典增加 `code`，原 `year`、`month`、`day` 合并成 `date`。参见[全市场逐条对照](https://github.com/sidazhang123/zsdtdx/blob/v3.0.18/docs/stock_his_xdxr_validation_2026-12-21.md)和[事件类别核验](https://github.com/sidazhang123/zsdtdx/blob/v3.0.18/docs/xdxr_categories_2026-12-21.md)。
 
 #### get_stock_stat
 

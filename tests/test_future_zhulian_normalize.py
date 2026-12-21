@@ -114,8 +114,6 @@ def test_future_thread_failure_is_recorded_without_serial_fallback(monkeypatch):
     fetcher.num_threads = 2
     fetcher.threads_per_host_ex = 1
     fetcher.parallel_total_timeout_seconds = 300.0
-    fetcher.force_recycle_on_timeout = False
-    fetcher.timeout_fallback_to_serial = False
     fetcher._fetch_future_serial = lambda *_args, **_kwargs: pytest.fail(
         "worker 级异常不应串行补拉"
     )

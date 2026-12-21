@@ -2,6 +2,7 @@
 
 import struct
 
+from tests.standard_daily import get_k_data
 from zsdtdx.net.hq import TdxHq_API
 from zsdtdx.params import TDXParams
 from zsdtdx.parser.get_index_bars import GetIndexBarsCmd
@@ -37,7 +38,7 @@ def test_get_k_data_stops_at_short_page_and_preserves_order(monkeypatch):
         return pages[start]
 
     api.get_security_bars = fetch
-    result = api.get_k_data("600000", "2020-01-01", "2020-12-31")
+    result = get_k_data(api, "600000", "2020-01-01", "2020-12-31")
     assert calls == [0, 2]
     assert result["date"].tolist() == ["2020-02-01", "2020-03-01", "2020-04-01"]
 
@@ -130,7 +131,6 @@ def test_pack_standard_kline_request_count_800_first_page():
 
 def test_default_standard_kline_page_size_is_800():
     """输入：协议常量与客户端缺省；输出：标准 K 线单页 800。"""
-    from zsdtdx.params import TDXParams
     from zsdtdx.engine.unified_client import UnifiedTdxClient
 
     assert TDXParams.MAX_KLINE_COUNT == 800

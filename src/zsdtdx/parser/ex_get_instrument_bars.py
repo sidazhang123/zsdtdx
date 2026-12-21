@@ -28,8 +28,6 @@ _KLINE_INNER = 0x2489
 _KLINE_SEQ = 0x0B
 _KLINE_UNK = 0x0101
 _KLINE_BODY_LEN = 0x36
-_KLINE_PREFIX_LEN = 42
-_KLINE_RECORD_LEN = 32
 
 
 def pack_extended_kline_request(

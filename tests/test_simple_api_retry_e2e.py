@@ -118,7 +118,7 @@ def _install_mock_shared_client(
 
     输入：
     1. bars_side_effect: 传给 get_security_bars 的 side_effect。
-    2. chunk_rows_impl: 若提供则替换 get_stock_kline_rows_for_chunk_tasks。
+    2. chunk_rows_impl: 提供模拟行，由测试转换成 fetch_chunk_columns 的列式结果。
     输出：
     1. (线程运行时上下文 UnifiedTdxClient, ensure patch 对象)；调用方须在 tearDown 中 stop patch。
     """
@@ -194,7 +194,7 @@ def _install_mock_shared_client(
     if chunk_rows_impl is not None:
 
         def fetch_columns(client, tasks, kind, qfq):
-            result = chunk_rows_impl(tasks=tasks, enable_cache=True, qfq=qfq)
+            result = chunk_rows_impl(tasks=tasks, qfq=qfq)
             for item in result["results"]:
                 item.update(
                     columns=_as_columns(item.pop("rows")),
@@ -319,7 +319,7 @@ class TestSimpleApiChunkReconnectRetryE2E(unittest.TestCase):
         _reset_parallel_state()
 
     def _make_flaky_chunk_fetch(self, state: Dict[str, int]):
-        def _impl(*, tasks: List[Dict[str, Any]], enable_cache: bool, qfq: bool = True):
+        def _impl(*, tasks: List[Dict[str, Any]], qfq: bool = True):
             state["chunk_attempts"] = int(state.get("chunk_attempts", 0)) + 1
             if state["chunk_attempts"] == 1:
                 raise RuntimeError("standard 无可用连接")

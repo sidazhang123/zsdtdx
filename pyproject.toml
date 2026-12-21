@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zsdtdx"
-version = "3.0.17"
+version = "3.0.18"
 description = "A-share/futures market data APIs inspired by pytdx; some request/response parsers are reimplemented, not a direct pytdx wrapper."
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.10"
@@ -15,7 +15,6 @@ dependencies = [
     "pandas",
     "PyYAML",
     "six",
-    "psutil",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -25,8 +24,16 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 
+[project.optional-dependencies]
+benchmark = ["psutil"]
+
 [tool.setuptools.dynamic]
 version = {attr = "zsdtdx.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["zsdtdx", "zsdtdx.*"]
+namespaces = false
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

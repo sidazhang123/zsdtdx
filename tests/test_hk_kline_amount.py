@@ -1,16 +1,19 @@
 """港股 K 线负成交额归零回归。"""
 
 import datetime as dt
+from unittest.mock import MagicMock
 
 import pandas as pd
 
+from tests._kline_page import page_from_rows
+from zsdtdx.engine.columnar_kline import fetch_chunk_columns, materialize_task_columns
 from zsdtdx.engine.unified_client import UnifiedTdxClient
 
 
 def _normalizer_client() -> UnifiedTdxClient:
     client = UnifiedTdxClient.__new__(UnifiedTdxClient)
     client._normalize_freq = lambda freq: str(freq)
-    client._stock_code_with_prefix_no_df = lambda **kwargs: str(kwargs["code"])
+    client._stock_code_with_prefix_no_df = lambda source, market, code: str(code)
     client._stock_code_with_prefix = lambda **kwargs: str(kwargs["code"])
     return client
 
@@ -32,15 +35,19 @@ def test_hk_task_rows_clamp_negative_amount_without_changing_volume():
         }
     ]
 
-    result = client._normalize_stock_kline_rows(
-        rows=rows,
-        source="ex",
-        market=31,
-        code="00045",
-        freq="15",
-        start_dt=dt.datetime(2026, 9, 14),
-        end_dt=dt.datetime(2026, 9, 18, 23, 59, 59),
+    client.ex_pool = MagicMock()
+    client.ex_pool.call.return_value = page_from_rows(rows)
+    client._resolve_stock_route_no_df = MagicMock(
+        return_value=("00045", {"source": "ex", "market": 31})
     )
+    task = {
+        "code": "00045",
+        "freq": "15",
+        "start_time": dt.datetime(2026, 9, 14),
+        "end_time": dt.datetime(2026, 9, 18, 23, 59, 59),
+    }
+    chunk = fetch_chunk_columns(client, [task], kind="stock")
+    result = materialize_task_columns(client, chunk["results"][0])
 
     assert result[0]["amount"] == 0
     assert result[0]["volume"] == 40

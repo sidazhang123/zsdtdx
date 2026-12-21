@@ -32,7 +32,6 @@ def _attach_pinned_pool(client, fake_call, hosts=None):
     pool.connect_company_info_host.side_effect = lambda candidates: (
         PersistentFailoverPool.connect_company_info_host(pool, candidates)
     )
-    pool.rotate_thread_host.return_value = False
     titles = {}
 
     def titled_call(method_name, *args, **kwargs):
@@ -696,8 +695,6 @@ def test_fetch_company_info_parallel_payload_forwards_category(monkeypatch):
     class _FakeFetcher:
         auto_prewarm_on_async = False
         company_info_codes_per_chunk = 40
-        company_info_stock_workers = 3
-        company_info_category_workers = 3
         company_info_max_inflight_multiplier = 2
         num_threads = 2
         config = {"output": {"return_df_default": False}}

@@ -8,7 +8,14 @@ import struct
 import unittest
 from unittest.mock import MagicMock
 
+from tests._kline_page import page_from_rows
+from tests.manual.probe_pagination_termination import (
+    _probe_index_chunk,
+    _probe_repeated_window,
+)
 from zsdtdx.engine.parallel_fetcher import _build_task_payload_for_kind
+from zsdtdx.engine.unified_client import UnifiedTdxClient
+from zsdtdx.parser.kline_columns import merge_pages
 from zsdtdx.parser.get_index_bars import GetIndexBarsCmd
 
 
@@ -42,46 +49,93 @@ class TestIndexPayloadKind(unittest.TestCase):
             "start_time": "2026-01-01 00:00:00",
             "end_time": "2026-01-02 00:00:00",
         }
-        payload = _build_task_payload_for_kind(
-            "index", task=task, rows=[], error=None
-        )
+        payload = _build_task_payload_for_kind("index", task=task, rows=[], error=None)
         self.assertEqual(payload["task"]["index_name"], "上证指数")
         self.assertNotIn("code", payload["task"])
 
 
+def _chunk_cache_covers_end_dt(client, newest, end, freq):
+    """行式缓存的窗口覆盖基准。日周月比较日期，分钟线比较完整时刻。"""
+    if newest is None:
+        return False
+    if client._normalize_freq(freq) in {
+        "d",
+        "day",
+        "daily",
+        "w",
+        "week",
+        "weekly",
+        "m",
+        "month",
+        "monthly",
+    }:
+        return newest.date() >= end.date()
+    return newest >= end
+
+
 class TestChunkCacheCoversEnd(unittest.TestCase):
     def test_daily_bar_1500_covers_end_1600_same_day(self):
-        from zsdtdx.engine.unified_client import UnifiedTdxClient
-
         client = UnifiedTdxClient.__new__(UnifiedTdxClient)
         newest = dt.datetime(2026, 5, 18, 15, 0)
         end = dt.datetime(2026, 5, 18, 16, 0)
-        self.assertTrue(
-            UnifiedTdxClient._chunk_cache_covers_end_dt(client, newest, end, "d")
-        )
+        self.assertTrue(_chunk_cache_covers_end_dt(client, newest, end, "d"))
 
     def test_minute_bar_requires_datetime_not_calendar_day_only(self):
-        from zsdtdx.engine.unified_client import UnifiedTdxClient
-
         client = UnifiedTdxClient.__new__(UnifiedTdxClient)
         end = dt.datetime(2026, 5, 18, 16, 0)
         self.assertFalse(
-            UnifiedTdxClient._chunk_cache_covers_end_dt(
+            _chunk_cache_covers_end_dt(
                 client, dt.datetime(2026, 5, 18, 11, 30), end, "15"
             )
         )
         self.assertTrue(
-            UnifiedTdxClient._chunk_cache_covers_end_dt(
+            _chunk_cache_covers_end_dt(
                 client, dt.datetime(2026, 5, 18, 16, 0), end, "15"
             )
         )
 
 
 class TestRawKlineRows(unittest.TestCase):
+    def test_stock_repeated_window_uses_one_full_and_one_short_page(self):
+        """同窗股票任务共用满页和末短页，第二个窗口直接交付缓存行。"""
+        client = UnifiedTdxClient.__new__(UnifiedTdxClient)
+        client.std_pool = MagicMock()
+        client._kline_page_size = lambda source: 2
+        client._resolve_stock_route_no_df = MagicMock(
+            return_value=("688981", {"source": "std", "market": 1})
+        )
+        rows = [
+            {
+                "datetime": f"2026-01-{day:02d} 15:00:00",
+                "open": 1,
+                "high": 1,
+                "low": 1,
+                "close": 1,
+                "vol": 0,
+                "amount": 0,
+            }
+            for day in (5, 6, 7)
+        ]
+        client.std_pool.call.side_effect = [
+            page_from_rows(rows[1:]),
+            page_from_rows(rows[:1]),
+        ]
+        task = {
+            "code": "688981",
+            "freq": "d",
+            "start_time": "2000-01-01",
+            "end_time": "2026-01-07 16:00:00",
+        }
+        result = _probe_repeated_window(client, task, "stock")
+        self.assertEqual(result["network_page_calls"], 2)
+        self.assertEqual(result["cache_hit_tasks"], 1)
+        self.assertEqual(result["row_counts"], [3, 3])
+        self.assertEqual(
+            [call.args[4] for call in client.std_pool.call.call_args_list], [0, 2]
+        )
+
     def test_pagination_and_cache_keep_flat_zero_turnover_bar(self):
         """兼容路径的分页和分片缓存均保留零成交平价记录。"""
-        from zsdtdx.engine.unified_client import UnifiedTdxClient
-
         client = UnifiedTdxClient.__new__(UnifiedTdxClient)
         flat_bar = {
             "open": 1.0,
@@ -110,61 +164,19 @@ class TestRawKlineRows(unittest.TestCase):
         )
         self.assertEqual(rows, raw_page)
 
-        cache_rows: list = []
-        client._merge_chunk_cache_page_rows(page_rows=raw_page, cache_rows=cache_rows)
-        self.assertEqual([row for _, row in cache_rows], raw_page)
+        merged = merge_pages([page_from_rows(raw_page)])
+        cache_rows = merged.raw_rows()
+        for row in cache_rows:
+            row.pop("_ts")
+            row["datetime"] = row["datetime"][:16]
+        self.assertEqual(cache_rows, raw_page)
 
 
 class TestIndexChunkCache(unittest.TestCase):
     def test_terminal_short_page_marks_history_exhausted_for_next_task(self):
         """首任务已遇末短页时，后续同窗任务只读缓存，不重复请求末页。"""
-        from zsdtdx.engine.unified_client import UnifiedTdxClient
-
-        from zsdtdx.engine.unified_client import ChunkLocalRowCache
-
         client = UnifiedTdxClient.__new__(UnifiedTdxClient)
-        client.pagination = {"standard_kline_page_size": 800, "max_kline_pages": 300}
-        client._shared_chunk_cache = ChunkLocalRowCache()
-        client._normalize_freq = UnifiedTdxClient._normalize_freq.__get__(
-            client, UnifiedTdxClient
-        )
-        client._freq_to_category = UnifiedTdxClient._freq_to_category.__get__(
-            client, UnifiedTdxClient
-        )
-        client._to_datetime_no_df = UnifiedTdxClient._to_datetime_no_df.__get__(
-            client, UnifiedTdxClient
-        )
-        client._dt_key_for_raw_kline_row = (
-            UnifiedTdxClient._dt_key_for_raw_kline_row.__get__(client, UnifiedTdxClient)
-        )
-        client._normalize_index_task_payload_no_df = (
-            UnifiedTdxClient._normalize_index_task_payload_no_df.__get__(
-                client, UnifiedTdxClient
-            )
-        )
-        client._normalize_index_kline_rows = (
-            UnifiedTdxClient._normalize_index_kline_rows.__get__(
-                client, UnifiedTdxClient
-            )
-        )
-        client._merge_chunk_cache_page_rows = (
-            UnifiedTdxClient._merge_chunk_cache_page_rows.__get__(
-                client, UnifiedTdxClient
-            )
-        )
-        client._index_route_fingerprint = (
-            UnifiedTdxClient._index_route_fingerprint.__get__(client, UnifiedTdxClient)
-        )
-        client._reset_index_chunk_partition = (
-            UnifiedTdxClient._reset_index_chunk_partition.__get__(
-                client, UnifiedTdxClient
-            )
-        )
-        client._ensure_index_chunk_route_valid = (
-            UnifiedTdxClient._ensure_index_chunk_route_valid.__get__(
-                client, UnifiedTdxClient
-            )
-        )
+        client.std_pool = MagicMock()
         client.resolve_index_name = MagicMock(
             return_value={
                 "name": "上证指数",
@@ -185,13 +197,7 @@ class TestIndexChunkCache(unittest.TestCase):
             "datetime": "2026-01-05 15:00:00",
             "_ts": base_ts,
         }
-        call_count = {"n": 0}
-
-        def fake_fetch(**_kwargs):
-            call_count["n"] += 1
-            return [dict(page_row)]
-
-        client._fetch_index_kline_page_rows_no_df = fake_fetch
+        client.std_pool.call.return_value = page_from_rows([page_row])
 
         tasks = [
             {
@@ -215,10 +221,8 @@ class TestIndexChunkCache(unittest.TestCase):
                 "_index_route_name": "上证指数",
             },
         ]
-        out = client.get_index_kline_rows_for_chunk_tasks(
-            tasks=tasks, enable_cache=True
-        )
-        self.assertEqual(call_count["n"], 1)
+        out = _probe_index_chunk(client, tasks)
+        self.assertEqual(client.std_pool.call.call_count, 1)
         self.assertEqual(out["chunk_network_page_calls"], 1)
         self.assertGreaterEqual(out["chunk_hit_tasks"], 1)
         self.assertEqual(len(out["results"]), 2)

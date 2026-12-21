@@ -7,10 +7,10 @@
 `zsdtdx` 是一个面向 A 股/期货行情场景的 Python 封装库，参考 pytdx 生态提供统一 API、连接池、重试和并行抓取能力。部分请求组包与回包解析已按实盘抓包重新实现，并非对 `pytdx` 的直接二次封装或运行时依赖；归属说明见 `THIRD_PARTY_NOTICES.md`。
 
 - **名称**：`zsdtdx`
-- **版本**：`3.0.7`（同时定义在 `pyproject.toml` 与 `src/zsdtdx/__init__.py`）
+- **版本**：`3.0.18`（同时定义在 `pyproject.toml` 与 `src/zsdtdx/__init__.py`）
 - **许可证**：MIT（见 `LICENSE`）
 - **Python 要求**：`>=3.10`
-- **核心依赖**：`numpy`、`numba`、`pandas`、`PyYAML`、`six`、`psutil`
+- **核心依赖**：`numpy`、`numba`、`pandas`、`PyYAML`、`six`。手工资源基准使用可选依赖 `psutil`
 
 主要对外能力：
 
@@ -20,6 +20,7 @@
 - 股票/指数/板块指数 K 线（同步 + 异步并行；任务类见 `kline_task.py`）
 - 商品期货 K 线
 - 全市场股票统计宽表（`get_stock_stat`）与期货实时最新价
+- 历史除权除息、分红送转与股本变动（`get_stock_his_xdxr`，支持全市场和指定股票）
 - 公司信息
 - 运行时失败/元数据 introspection
 
@@ -39,6 +40,7 @@
 │   ├── biz/                    # 各领域业务门面（由 simple_api 调用）
 │   │   ├── stock_kline.py      # 股票 K 线
 │   │   ├── stock_stat.py       # 全市场股票统计宽表
+│   │   ├── stock_his_xdxr.py   # 历史除权股本事件明细
 │   │   ├── index_kline.py      # 指数 K 线
 │   │   ├── block_kline.py      # 板块指数 K 线
 │   │   ├── future_kline.py     # 期货 K 线（codes/freq 批入口）
@@ -64,6 +66,7 @@
 │       ├── base.py
 │       ├── infoharbor_block.py  # 板块正文与通达信基础行业
 │       ├── get_security_bars.py
+│       ├── get_xdxr_info.py    # 批量 0x000F 历史除权股本
 │       ├── get_index_bars.py
 │       ├── ex_get_instrument_bars.py
 │       └── ...（每条协议一个文件）
@@ -88,7 +91,7 @@ python -m build
 打包关键点：
 
 - `pyproject.toml` 中 `tool.setuptools.dynamic.version` 从 `zsdtdx.__version__` 读取版本号。
-- `MANIFEST.in` 显式包含 `README.md`、`CHANGELOG.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md` 以及 `src/zsdtdx/*.yaml`。
+- `MANIFEST.in` 包含项目说明、许可证及包内 YAML，排除 `tests/`（含 `tests/manual/`）。wheel 只发现 `src/zsdtdx` 及其子包。发布前使用 `py -m pytest tests/test_distribution.py -q` 检查两种产物，需预先安装 `build`。
 - 安装后 `config.yaml` 随包分发，作为未调用 `set_config_path()` 时的默认配置。
 
 ## 4. 测试命令
@@ -99,11 +102,11 @@ python -m build
 # 纯离线回归
 py -m pytest tests/ -q --ignore=tests/test_simple_api_retry_e2e.py --ignore=tests/test_user_acceptance_tcp_config.py
 
-# 完整回归（其中 26 例会执行真实 TCP 探测）
+# 完整回归（包含真实 TCP 探测）
 py -m pytest tests/ -q
 ```
 
-- 当前共有 355 个用例；均可在离线或本机回环环境中运行。
+- 3.0.18 发布时完整回归共 633 个用例。离线环境使用上面的纯离线命令。
 - `pyproject.toml` 已配置 `pythonpath = ["src"]`、`testpaths = ["tests"]`、`norecursedirs = ["manual", ...]`。
 - 不要修改 `tests/` 下现有用例的语义，除非修复接口变更导致的编译/调用错误。
 
@@ -162,6 +165,7 @@ with get_client() as client:
 - `get_future_kline`
 - `get_company_info`（sync 返回全文；async 正文只在队列 data 事件，`job.result()` 返回 `total_codes`、`success_codes`、`failed_codes`）
 - `get_stock_stat`（默认 054B 同站 4 连接，zhb 与行情重叠，0010 在行情页结束后并发；`quotes_only=True` 只返回 054B 实时列，不拉 0010/zhb；zhb 复用板块命名文件 6h 缓存）
+- `get_stock_his_xdxr`（默认取标准码表沪深北股票，指定代码跳过码表。0x000F 每包最多请求 200 只，按声明组数续取。含北交所的查询只走 `szshbj`。返回扁平 `list[dict]`，每条含 `code`、`date`，同日多事件保序，无事件返回 `[]`）
 - `get_future_latest_price`
 - `get_runtime_failures`
 - `get_runtime_metadata`
@@ -230,7 +234,7 @@ K 线数据契约：
 ### 6.4 依赖管理
 
 - 新增依赖前先在 `pyproject.toml` 的 `[project] dependencies` 中声明。
-- 避免引入不必要的重量级第三方库；项目仅依赖 `numpy/pandas/PyYAML/six/psutil`。
+- 避免引入不必要的重量级第三方库；项目仅依赖 `numpy/numba/pandas/PyYAML/six`，`psutil` 仅用于手工基准。
 
 ## 7. 关键架构说明
 
@@ -284,6 +288,7 @@ K 线数据契约：
 | 协议解析字段/数值刻度 | `src/zsdtdx/util/helper.py` + `src/zsdtdx/parser/*.py` |
 | ETF 完整名称（0x02C5/0x06B9） | `src/zsdtdx/parser/get_report_file.py` + `engine.unified_client.get_etf_code_name_map` |
 | 股票统计宽表 | `src/zsdtdx/biz/stock_stat.py` + `parser/get_board_quote_page.py` / `get_finance_info_batch.py` / `tdxstat.py` |
+| 历史除权股本 | `src/zsdtdx/biz/stock_his_xdxr.py` + `engine/unified_client.py` + `parser/get_xdxr_info.py` |
 | 股票所属板块 | `src/zsdtdx/parser/infoharbor_block.py` + `engine.unified_client.get_stock_concepts` |
 | 默认配置项 | `src/zsdtdx/config.yaml` + `README.md` 中的示例 |
 | 版本号 | `pyproject.toml`、`src/zsdtdx/__init__.py`、`CHANGELOG.md` |

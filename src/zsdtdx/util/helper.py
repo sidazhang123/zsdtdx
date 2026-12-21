@@ -2,28 +2,19 @@
 模块：`util/helper.py`。
 
 职责：
-1. 提供协议解析层共用的二进制解码与 K 线数值格式化工具。
-2. K 线 OHLC/量能刻度仅在 socket 解析出口通过本模块函数完成（向量化批量为主）。
-3. 聚合可复用的通用工具函数，供 parser 与上层 API 共享。
+1. 解码价格、成交量，规范证券代码和任务时间窗口。
+2. 管理共享客户端上下文与配置入口。
 
 边界：
-1. 本模块仅负责当前文件定义范围，不承担其它分层编排职责。
-2. 错误语义、重试策略与容错逻辑以实现与调用方约定为准。
+1. 各协议字段及 K 线列式数据的解析由 parser 负责。
 """
 
-# coding=utf-8
-
 import re
-import struct
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type
 
 from zsdtdx.params import TDXParams
-
-# imported inside functions to avoid circular dependency
-# from zsdtdx.engine.parallel_fetcher import set_active_config_path
-# from zsdtdx.engine.unified_client import UnifiedTdxClient
 
 
 def _hms_parts(value: str) -> Tuple[int, int, int]:
@@ -142,110 +133,6 @@ def get_volume(ivol):
         dbl_xmm1 *= 2.0
 
     return dbl_xmm6 + dbl_xmm0 + dbl_xmm3 + dbl_xmm1
-
-
-def format_socket_kline_page_inplace(
-    opens: Any,
-    closes: Any,
-    highs: Any,
-    lows: Any,
-    volumes: Any,
-    amounts: Any,
-    count: int,
-    *,
-    settlement_prices: Any = None,
-    positions: Any = None,
-) -> None:
-    """
-    单页 K 线数组原地向量化格式化（socket 层唯一批量出口）。
-
-    输入：
-    1. opens/closes/highs/lows/volumes: 长度不少于 count 的 float64 numpy 数组。
-    2. amounts: 可选；为 None 时跳过成交额 rint（期货等无 amount 场景）。
-    3. count: 本页有效 bar 数。
-    3. settlement_prices: 可选，期货结算价/price，与 OHLC 同为 2 位小数。
-    4. positions: 可选，持仓量，与量能同为整数四舍五入。
-    输出：
-    1. 无；原地写入刻度（OHLC/结算价 `np.round(..., 2)`，量能/持仓 `np.rint`）。
-    用途：
-    1. parser 在组 dict 前一次性刻度，避免逐 bar Python round。
-    边界条件：
-    1. count<=0 时 no-op；调用方组 dict 时对量能/持仓字段使用 int(...)。
-    """
-    n = int(count)
-    if n <= 0:
-        return
-    import numpy as np
-
-    sl = slice(0, n)
-    price_like = [opens, closes, highs, lows]
-    if settlement_prices is not None:
-        price_like.append(settlement_prices)
-    for arr in price_like:
-        np.round(arr[sl], 2, out=arr[sl])
-    np.rint(volumes[sl], out=volumes[sl])
-    if amounts is not None:
-        np.rint(amounts[sl], out=amounts[sl])
-    if positions is not None:
-        np.rint(positions[sl], out=positions[sl])
-
-
-def get_datetime(category, buffer, pos):
-    """
-    输入：
-    1. category: 输入参数，约束以协议定义与函数实现为准。
-    2. buffer: 输入参数，约束以协议定义与函数实现为准。
-    3. pos: 输入参数，约束以协议定义与函数实现为准。
-    输出：
-    1. 返回值语义由函数实现定义；无返回时为 `None`。
-    用途：
-    1. 执行 `get_datetime` 对应的协议处理、数据解析或调用适配逻辑。
-    边界条件：
-    1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-    """
-    year = 0
-    month = 0
-    day = 0
-    hour = 15
-    minute = 0
-    if category < 4 or category == 7 or category == 8:
-        (zipday, tminutes) = struct.unpack("<HH", buffer[pos : pos + 4])
-        year = (zipday >> 11) + 2004
-        month = int((zipday % 2048) / 100)
-        day = (zipday % 2048) % 100
-
-        hour = int(tminutes / 60)
-        minute = tminutes % 60
-    else:
-        (zipday,) = struct.unpack("<I", buffer[pos : pos + 4])
-
-        year = int(zipday / 10000)
-        month = int((zipday % 10000) / 100)
-        day = zipday % 100
-
-    pos += 4
-
-    return year, month, day, hour, minute, pos
-
-
-def get_time(buffer, pos):
-    """
-    输入：
-    1. buffer: 输入参数，约束以协议定义与函数实现为准。
-    2. pos: 输入参数，约束以协议定义与函数实现为准。
-    输出：
-    1. 返回值语义由函数实现定义；无返回时为 `None`。
-    用途：
-    1. 执行 `get_time` 对应的协议处理、数据解析或调用适配逻辑。
-    边界条件：
-    1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-    """
-    (tminutes,) = struct.unpack("<H", buffer[pos : pos + 2])
-    hour = int(tminutes / 60)
-    minute = tminutes % 60
-    pos += 2
-
-    return hour, minute, pos
 
 
 def indexbytes(data, pos):

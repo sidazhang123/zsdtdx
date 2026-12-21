@@ -2,12 +2,18 @@
 
 本目录脚本需用 `py tests/manual/<脚本名>` 直接运行，**不由** `pytest` 自动收集（见 `pyproject.toml` 中 `norecursedirs`）。
 
+### 探测专用协议
+
+`_probe_hq.py` 提供标准行情探测类 `ProbeHqAPI` 及扩展行情探测类 `ProbeExHqAPI`。原始回包 `send_raw_pkg`、五档 `get_security_quotes` 和证券数量 `get_security_count` 可通过独立的 `get_probe_client()` 连接池按名称调用。扩展码表探测直调 `ProbeExHqAPI.get_instrument_count`。这些扩展只随脚本加载，不改变生产客户端的方法或当前连接。
+
+在仓库根目录执行 `py -m pip install -e ".[benchmark]"` 可为资源基准安装 `psutil`。
+
 | 脚本 | 用途 | 网络 |
 |------|------|------|
 | `smoke_index_kline_sync_async_demo.py` | 指数 K 线 sync/async 小样本冒烟 | 是 |
 | `probe_pytdx_standard_hosts.py` | 标准行情 host 连通性探测 | 是 |
 | `probe_kline_pagination_direction.py` | K 线 `start` 分页方向实测 | 是 |
-| `probe_pagination_termination.py` | 各分页协议末短页及后继空页实测 | 是 |
+| `probe_pagination_termination.py` | 各分页协议末短页、后继空页及列式分片重复窗口实测 | 是 |
 | `probe_ex_instrument_pagination.py` | 扩展码表可变页长与空页终止实测 | 是 |
 | `verify_zz2000_1315_bar.py` | 中证2000 单 bar（13:15）行为验证 | 是 |
 | `run_stock_kline_async_full_compare.py` | 全量股票 async K 线单环境基准（workspace / site_packages） | 是 |

@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import json
+import sys
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+
 from zsdtdx import get_client
+from zsdtdx.engine.columnar_kline import fetch_chunk_columns, materialize_task_columns
 from zsdtdx.params import TDXParams
 
 
@@ -73,6 +78,49 @@ def _pick_future_route(client: Any) -> dict[str, Any]:
     return dict(records[0])
 
 
+def _probe_index_chunk(client, tasks):
+    """按指数任务探测列式分页。单窗空页或请求失败时只刷新一次路由，重试失败向外抛出。"""
+    try:
+        chunk = fetch_chunk_columns(client, tasks, kind="index")
+    except (RuntimeError, OSError):
+        pass
+    else:
+        if len(tasks) != 1 or chunk["results"][0]["error"] != "no_data":
+            return chunk
+
+    route = client.resolve_index_name(index_name=tasks[0]["index_name"], refresh=True)
+    refreshed = [
+        {
+            **task,
+            "_index_route_source": route["source"],
+            "_index_route_market": route["market"],
+            "_index_route_code": route["code"],
+            "_index_route_name": route["name"],
+        }
+        for task in tasks
+    ]
+    return fetch_chunk_columns(client, refreshed, kind="index")
+
+
+def _probe_repeated_window(client, task, kind):
+    """抓取同一窗口两遍，返回实际分页次数、缓存命中数和逐任务交付行数。"""
+    tasks = [dict(task), dict(task)]
+    chunk = (
+        _probe_index_chunk(client, tasks)
+        if kind == "index"
+        else fetch_chunk_columns(client, tasks, kind="stock")
+    )
+    if chunk["chunk_hit_tasks"] < 1:
+        raise AssertionError(f"{kind} 末短页后的同窗任务未命中 chunk 缓存")
+    return {
+        "network_page_calls": chunk["chunk_network_page_calls"],
+        "cache_hit_tasks": chunk["chunk_hit_tasks"],
+        "row_counts": [
+            len(materialize_task_columns(client, item)) for item in chunk["results"]
+        ],
+    }
+
+
 def main() -> None:
     """探测标准码表、三类标准 K 线、扩展 K 线与统计版面。"""
     results: dict[str, Any] = {}
@@ -91,7 +139,7 @@ def main() -> None:
                 max_pages=20,
             )
 
-        category = int(TDXParams.KLINE_TYPE_DAILY)
+        category = client._freq_to_category("d")
         std_kline_page = int(TDXParams.MAX_KLINE_COUNT)
         results["std_stock_daily_600000"] = _probe_until_terminal(
             lambda start, count: client.std_pool.call(
@@ -201,15 +249,9 @@ def main() -> None:
             "start_time": "2000-01-01 00:00:00",
             "end_time": end_text,
         }
-        stock_chunk = client.get_stock_kline_rows_for_chunk_tasks(
-            tasks=[dict(stock_task), dict(stock_task)],
-            enable_cache=True,
+        results["integrated_stock_chunk_terminal_cache"] = _probe_repeated_window(
+            client, stock_task, "stock"
         )
-        results["integrated_stock_chunk_terminal_cache"] = {
-            "network_page_calls": stock_chunk["chunk_network_page_calls"],
-            "cache_hit_tasks": stock_chunk["chunk_hit_tasks"],
-            "row_counts": [len(item["rows"]) for item in stock_chunk["results"]],
-        }
 
         index_task = {
             "index_name": "中证2000",
@@ -221,17 +263,9 @@ def main() -> None:
             "_index_route_code": str(index_route["code"]),
             "_index_route_name": str(index_route["name"]),
         }
-        index_chunk = client.get_index_kline_rows_for_chunk_tasks(
-            tasks=[dict(index_task), dict(index_task)],
-            enable_cache=True,
+        results["integrated_index_chunk_terminal_cache"] = _probe_repeated_window(
+            client, index_task, "index"
         )
-        results["integrated_index_chunk_terminal_cache"] = {
-            "network_page_calls": index_chunk["chunk_network_page_calls"],
-            "cache_hit_tasks": index_chunk["chunk_hit_tasks"],
-            "row_counts": [len(item["rows"]) for item in index_chunk["results"]],
-        }
-        if stock_chunk["chunk_hit_tasks"] < 1 or index_chunk["chunk_hit_tasks"] < 1:
-            raise AssertionError("末短页后的同窗任务未命中 chunk 缓存")
 
     print(json.dumps(results, ensure_ascii=False, indent=2))
 

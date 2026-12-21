@@ -2,8 +2,9 @@ include README.md
 include CHANGELOG.md
 include LICENSE
 include THIRD_PARTY_NOTICES.md
-include tests/__init__.py
-include tests/manual/compare_std_host_bars.py
 recursive-include src/zsdtdx *.yaml
+prune tests
+prune test
+prune manual
 global-exclude __pycache__
 global-exclude *.py[cod]

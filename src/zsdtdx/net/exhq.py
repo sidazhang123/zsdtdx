@@ -2,7 +2,7 @@
 模块：`exhq.py`。
 
 职责：
-1. 封装扩展行情协议命令，向上层提供市场、合约、报价、K 线和逐笔请求。
+1. 封装扩展行情协议命令，向上层提供市场、合约、报价和 K 线请求。
 2. 为每个公开方法创建对应 parser，并通过同一 socket client 完成调用。
 
 边界：
@@ -14,19 +14,10 @@
 
 from zsdtdx.net.base_socket_client import BaseSocketClient, update_last_ack_time
 from zsdtdx.params import TDXParams
-from zsdtdx.parser.ex_get_history_instrument_bars_range import (
-    GetHistoryInstrumentBarsRange,
-)
-from zsdtdx.parser.ex_get_history_minute_time_data import GetHistoryMinuteTimeData
-from zsdtdx.parser.ex_get_history_transaction_data import GetHistoryTransactionData
 from zsdtdx.parser.ex_get_instrument_bars import GetInstrumentBars
-from zsdtdx.parser.ex_get_instrument_count import GetInstrumentCount
 from zsdtdx.parser.ex_get_instrument_info import GetInstrumentInfo
 from zsdtdx.parser.ex_get_instrument_quote import GetInstrumentQuote
-from zsdtdx.parser.ex_get_instrument_quote_list import GetInstrumentQuoteList
 from zsdtdx.parser.ex_get_markets import GetMarkets
-from zsdtdx.parser.ex_get_minute_time_data import GetMinuteTimeData
-from zsdtdx.parser.ex_get_transaction_data import GetTransactionData
 from zsdtdx.parser.ex_setup_commands import ExSetupCmd1
 
 
@@ -59,21 +50,6 @@ class TdxExHq_API(BaseSocketClient):
         1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
         """
         cmd = GetMarkets(self.client)
-        return cmd.call_api()
-
-    @update_last_ack_time
-    def get_instrument_count(self):
-        """
-        输入：
-        1. 无显式输入参数。
-        输出：
-        1. 返回值语义由函数实现定义；无返回时为 `None`。
-        用途：
-        1. 执行 `get_instrument_count` 对应的协议处理、数据解析或调用适配逻辑。
-        边界条件：
-        1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-        """
-        cmd = GetInstrumentCount(self.client)
         return cmd.call_api()
 
     @update_last_ack_time
@@ -123,99 +99,6 @@ class TdxExHq_API(BaseSocketClient):
         return cmd.call_api()
 
     @update_last_ack_time
-    def get_minute_time_data(self, market, code):
-        """
-        输入：
-        1. market: 输入参数，约束以协议定义与函数实现为准。
-        2. code: 输入参数，约束以协议定义与函数实现为准。
-        输出：
-        1. 返回值语义由函数实现定义；无返回时为 `None`。
-        用途：
-        1. 执行 `get_minute_time_data` 对应的协议处理、数据解析或调用适配逻辑。
-        边界条件：
-        1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-        """
-        cmd = GetMinuteTimeData(self.client)
-        cmd.setParams(market, code)
-        return cmd.call_api()
-
-    @update_last_ack_time
-    def get_history_minute_time_data(self, market, code, date):
-        """
-        输入：
-        1. market: 输入参数，约束以协议定义与函数实现为准。
-        2. code: 输入参数，约束以协议定义与函数实现为准。
-        3. date: 输入参数，约束以协议定义与函数实现为准。
-        输出：
-        1. 返回值语义由函数实现定义；无返回时为 `None`。
-        用途：
-        1. 执行 `get_history_minute_time_data` 对应的协议处理、数据解析或调用适配逻辑。
-        边界条件：
-        1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-        """
-        cmd = GetHistoryMinuteTimeData(self.client)
-        cmd.setParams(market, code, date=date)
-        return cmd.call_api()
-
-    @update_last_ack_time
-    def get_transaction_data(self, market, code, start=0, count=1800):
-        """
-        输入：
-        1. market: 输入参数，约束以协议定义与函数实现为准。
-        2. code: 输入参数，约束以协议定义与函数实现为准。
-        3. start: 输入参数，约束以协议定义与函数实现为准。
-        4. count: 输入参数，约束以协议定义与函数实现为准。
-        输出：
-        1. 返回值语义由函数实现定义；无返回时为 `None`。
-        用途：
-        1. 执行 `get_transaction_data` 对应的协议处理、数据解析或调用适配逻辑。
-        边界条件：
-        1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-        """
-        cmd = GetTransactionData(self.client)
-        cmd.setParams(market, code, start=start, count=count)
-        return cmd.call_api()
-
-    @update_last_ack_time
-    def get_history_transaction_data(self, market, code, date, start=0, count=1800):
-        """
-        输入：
-        1. market: 输入参数，约束以协议定义与函数实现为准。
-        2. code: 输入参数，约束以协议定义与函数实现为准。
-        3. date: 输入参数，约束以协议定义与函数实现为准。
-        4. start: 输入参数，约束以协议定义与函数实现为准。
-        5. count: 输入参数，约束以协议定义与函数实现为准。
-        输出：
-        1. 返回值语义由函数实现定义；无返回时为 `None`。
-        用途：
-        1. 执行 `get_history_transaction_data` 对应的协议处理、数据解析或调用适配逻辑。
-        边界条件：
-        1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-        """
-        cmd = GetHistoryTransactionData(self.client)
-        cmd.setParams(market, code, date, start=start, count=count)
-        return cmd.call_api()
-
-    @update_last_ack_time
-    def get_history_instrument_bars_range(self, market, code, start, end):
-        """
-        输入：
-        1. market: 输入参数，约束以协议定义与函数实现为准。
-        2. code: 输入参数，约束以协议定义与函数实现为准。
-        3. start: 输入参数，约束以协议定义与函数实现为准。
-        4. end: 输入参数，约束以协议定义与函数实现为准。
-        输出：
-        1. 返回值语义由函数实现定义；无返回时为 `None`。
-        用途：
-        1. 执行 `get_history_instrument_bars_range` 对应的协议处理、数据解析或调用适配逻辑。
-        边界条件：
-        1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-        """
-        cmd = GetHistoryInstrumentBarsRange(self.client)
-        cmd.setParams(market, code, start, end)
-        return cmd.call_api()
-
-    @update_last_ack_time
     def get_instrument_info(self, start, count=None):
         """
         输入：
@@ -230,23 +113,4 @@ class TdxExHq_API(BaseSocketClient):
         """
         cmd = GetInstrumentInfo(self.client)
         cmd.setParams(start, count)
-        return cmd.call_api()
-
-    @update_last_ack_time
-    def get_instrument_quote_list(self, market, category, start=0, count=80):
-        """
-        输入：
-        1. market: 输入参数，约束以协议定义与函数实现为准。
-        2. category: 输入参数，约束以协议定义与函数实现为准。
-        3. start: 输入参数，约束以协议定义与函数实现为准。
-        4. count: 输入参数，约束以协议定义与函数实现为准。
-        输出：
-        1. 返回值语义由函数实现定义；无返回时为 `None`。
-        用途：
-        1. 执行 `get_instrument_quote_list` 对应的协议处理、数据解析或调用适配逻辑。
-        边界条件：
-        1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-        """
-        cmd = GetInstrumentQuoteList(self.client)
-        cmd.setParams(market, category, start, count)
         return cmd.call_api()

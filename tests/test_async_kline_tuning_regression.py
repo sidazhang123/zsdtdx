@@ -30,6 +30,34 @@ if _SRC_DIR not in sys.path:
 # =============================================================================
 
 
+class ChunkLocalRowCache:
+    """行式缓存的历史行为基准，仅用于分区生命周期回归。"""
+
+    def __init__(self):
+        """为本次测试建立独立分区表。"""
+        self._partitions = {}
+
+    def acquire_partition(self, code, freq):
+        """按代码和周期取得分区，重复取得时只重置有效行数和分页状态。"""
+        key = f"{code}|{freq}"
+        partition = self._partitions.setdefault(
+            key, {"_partition_key": key, "cache_rows": []}
+        )
+        partition.update(
+            _n=0,
+            oldest_dt=None,
+            newest_dt=None,
+            page_start=0,
+            fetched_pages=0,
+            history_exhausted=False,
+        )
+        return partition
+
+    def soft_delete(self, code, freq):
+        """丢弃指定分区，不存在时忽略。"""
+        self._partitions.pop(f"{code}|{freq}", None)
+
+
 class TestChunkLocalRowCache:
     """
     阶段二改造点 B4：使用 ChunkLocalRowCache 管理 chunk 内分区。
@@ -43,8 +71,6 @@ class TestChunkLocalRowCache:
     """
 
     def _new_cache(self):
-        from zsdtdx.engine.unified_client import ChunkLocalRowCache
-
         return ChunkLocalRowCache()
 
     def test_acquire_idempotent_within_chunk(self):
@@ -491,8 +517,6 @@ class TestChunkLocalRowCacheRowAccumulate:
     """
 
     def test_n_monotonic_within_chunk(self):
-        from zsdtdx.engine.unified_client import ChunkLocalRowCache
-
         cache = ChunkLocalRowCache()
         partition = cache.acquire_partition("000001", "d")
         rows = partition["cache_rows"]

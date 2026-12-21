@@ -4,7 +4,7 @@ import struct
 
 import pytest
 
-from zsdtdx.parser.get_xdxr_info import GetXdXrInfo
+from zsdtdx.parser.get_xdxr_info import GetXdXrInfoBatch
 
 
 _CAPITAL = ("panqianliutong", "qianzongguben", "panhouliutong", "houzongguben")
@@ -12,11 +12,12 @@ _CAPITAL = ("panqianliutong", "qianzongguben", "panhouliutong", "houzongguben")
 
 def _parse(*events):
     """输入日期、类别和 16 字节数值区，按给定顺序返回记录，支持空报文。"""
-    body = struct.pack("<9xH", len(events))
+    key = b"\x01600000"
+    body = struct.pack("<H7sH", 1, key, len(events))
     for date, category, payload in events:
         assert len(payload) == 16
-        body += struct.pack("<8xIB", date, category) + payload
-    return GetXdXrInfo(None).parseResponse(body)
+        body += struct.pack("<7sxIB", key, date, category) + payload
+    return GetXdXrInfoBatch(None).parseResponse(body)[0][2]
 
 
 @pytest.mark.parametrize(
@@ -46,7 +47,7 @@ def test_issue_does_not_replace_float_until_listing():
         (20030120, 8, bytes.fromhex("00606a478083b04800c8af478029bf48")),
     )
     assert [r["panhouliutong"] for r in rows] == [60000, None, 90000]
-    assert [r["day"] for r in rows] == [22, 3, 20]
+    assert [r["date"] for r in rows] == ["2002-08-22", "2003-01-03", "2003-01-20"]
     assert tuple(rows[2][k] for k in _CAPITAL) == (60000, 361500, 90000, 391500)
     assert rows[2]["issue_price"] is rows[2]["issue_shares_wan"] is None
 
@@ -142,10 +143,10 @@ def test_unknown_events_keep_metadata_but_never_invent_share_counts():
         (20070701, 255, struct.pack("<4f", 1, 2, 3, 4)),
         (20070711, 1, struct.pack("<4f", 0.06, 0, 0, 0)),
     )
-    assert [(r["month"], r["day"], r["category"]) for r in rows] == [
-        (6, 30, 4),
-        (7, 1, 255),
-        (7, 11, 1),
+    assert [(r["date"], r["category"]) for r in rows] == [
+        ("2007-06-30", 4),
+        ("2007-07-01", 255),
+        ("2007-07-11", 1),
     ]
     assert all(row[k] is None for row in rows[:2] for k in _CAPITAL)
     assert rows[2]["fenhong"] == pytest.approx(0.06)

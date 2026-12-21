@@ -58,7 +58,6 @@ def configure_logging(config: Optional[Mapping[str, Any]] = None) -> None:
 
     if _handler is None:
         _handler = logging.StreamHandler()
-        _handler._zsdtdx_handler = True  # type: ignore[attr-defined]
         log.addHandler(_handler)
 
     _handler.setLevel(output_level)

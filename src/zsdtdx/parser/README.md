@@ -10,36 +10,28 @@
 
 - `__init__.py`
 - `base.py`
-- `ex_get_history_instrument_bars_range.py`
-- `ex_get_history_minute_time_data.py`
-- `ex_get_history_transaction_data.py`
+- `setup_base.py`
+- `block_index_catalog.py`（板块指数目录）
+- `get_block_bars.py`（板块 K 线）
+- `kline_columns.py`、`_kline_numba.py`、`diff_kline_page.py`（K 线列式解析）
+- `stock_regions.py`（股票地区）
 - `ex_get_instrument_bars.py`
-- `ex_get_instrument_count.py`
 - `ex_get_instrument_info.py`
 - `ex_get_instrument_quote.py`
-- `ex_get_instrument_quote_list.py`
 - `ex_get_markets.py`
-- `ex_get_minute_time_data.py`
-- `ex_get_transaction_data.py`
 - `ex_setup_commands.py`
 - `get_company_info_category.py`
 - `get_company_info_content.py`
 - `get_finance_info_batch.py`（批量 0x0010 财务/股本）
 - `get_board_quote_page.py`（0x054B 版面分页）
 - `tdxstat.py`（zhb 内 tdxstat/tdxstat2、地区与行业名表）
-- `get_history_minute_time_data.py`
-- `get_history_transaction_data.py`
 - `get_index_bars.py`
-- `get_minute_time_data.py`
 - `get_report_file.py`（标准行情命名文件：0x02C5 元数据、0x06B9 分页）
 - `infoharbor_block.py`（`infoharbor_block.dat` 板块正文，以及 `tdxhy.cfg` / `tdxzs.cfg` 基础行业）
 - `get_security_bars.py`
-- `get_security_count.py`
 - `get_security_list.py`
 - `get_security_quotes.py`
-- `get_transaction_data.py`
-- `get_xdxr_info.py`
-- `raw_parser.py`
+- `get_xdxr_info.py`（批量 0x000F 历史除权股本，按声明组数解码，校验附带的下一组）
 - `setup_commands.py`
 
 ## 职责边界

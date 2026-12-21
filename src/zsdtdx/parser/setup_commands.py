@@ -40,6 +40,7 @@ class SetupCmd1(SetupResponsePassthroughParser):
         """
         self.send_pkg = bytearray(_SETUP1_PREFIX + os.urandom(8))
 
+
 class SetupCmd2(SetupResponsePassthroughParser):
     def setup(self):
         """
@@ -49,6 +50,7 @@ class SetupCmd2(SetupResponsePassthroughParser):
         边界：必须紧接第一条 292 字节包之后发送。
         """
         self.send_pkg = bytearray.fromhex("0c 02 18 94 00 01 03 00 03 00 0d 00 02")
+
 
 class SetupCmd3(SetupResponsePassthroughParser):
     def setup(self):

@@ -113,7 +113,7 @@ class GetSecurityQuotesCmd(BaseParser):
         输出：
         1. 成功解析的股票行列表；单条损坏时跳过该条，不返回 None。
         用途：
-        1. 供 `get_security_quotes` 解码。
+        1. 版面行情复用单条解码，手工探测也可传入整批五档报价。
         边界条件：
         1. 未上市占位码的 servertime 可能为 0：本条记空时间，不得抛错，以免连接池把整批重试。
         """

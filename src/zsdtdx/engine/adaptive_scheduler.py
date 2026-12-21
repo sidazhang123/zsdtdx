@@ -259,9 +259,9 @@ class AdaptiveConcurrencyController:
                 self._threads_per_host[source],
             )
 
-    def _refresh_cooldown(self, source: str, state: _HostWindow, now: float) -> None:
+    def _refresh_cooldown(self, state: _HostWindow, now: float) -> None:
         """
-        输入侧名、host 状态与当前时间。
+        输入 host 状态与当前时间。
         输出：无。
         用途：冷却结束后重新允许派发；配额保持降后的值，由后续成功逐步抬回。
         边界：不在此处抬高 thread_cap；failed_ceiling 继续作为回升目标保留。
@@ -290,7 +290,7 @@ class AdaptiveConcurrencyController:
                 continue
             if not bool(state.selectable):
                 continue
-            self._refresh_cooldown(source, state, now)
+            self._refresh_cooldown(state, now)
             if state.cooldown_until > now:
                 continue
             if int(state.thread_inflight) >= max(1, int(state.thread_cap)):

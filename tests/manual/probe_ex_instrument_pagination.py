@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
-import zsdtdx
 import yaml
 
-from zsdtdx.net.exhq import TdxExHq_API
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import zsdtdx
+from _probe_hq import ProbeExHqAPI
+from zsdtdx.engine.unified_client import UnifiedTdxClient
 from zsdtdx.params import TDXParams
 
 
 def _probe_kline_terminal(
-    api: TdxExHq_API, *, market: int, code: str
+    api: ProbeExHqAPI, *, market: int, code: str
 ) -> dict[str, object]:
     """连续请求扩展日线，验证末短页的下一页确实为空。"""
     page_size = int(TDXParams.MAX_EXTENDED_KLINE_COUNT)
@@ -21,7 +26,7 @@ def _probe_kline_terminal(
     lengths: list[int] = []
     for _ in range(40):
         page = api.get_instrument_bars(
-            TDXParams.KLINE_TYPE_DAILY,
+            UnifiedTdxClient.PERIOD_MAP["d"],
             market,
             code,
             start,
@@ -35,7 +40,7 @@ def _probe_kline_terminal(
             return {"page_lengths": lengths, "terminal": "empty"}
         if length < page_size:
             after = api.get_instrument_bars(
-                TDXParams.KLINE_TYPE_DAILY,
+                UnifiedTdxClient.PERIOD_MAP["d"],
                 market,
                 code,
                 start + length,
@@ -57,7 +62,7 @@ def _probe_kline_terminal(
 def _probe_host(host: str) -> dict[str, object]:
     """探测单个扩展行情节点，返回完整分页长度摘要。"""
     hostname, port = host.rsplit(":", 1)
-    api = TdxExHq_API()
+    api = ProbeExHqAPI()
     pages: list[dict[str, int]] = []
     with api.connect(hostname, int(port)):
         advertised = api.get_instrument_count()

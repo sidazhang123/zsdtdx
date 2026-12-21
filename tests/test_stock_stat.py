@@ -55,25 +55,34 @@ def test_board_quote_page_pack_clamps_to_80():
     assert count == 80
 
 
+def _get_board_quote_rows(fetch_page):
+    """用一个离线连接执行真实 054B 分页，验证请求参数并记录终止位置。"""
+    client = UnifiedTdxClient.__new__(UnifiedTdxClient)
+    pool = _FakeQuotePool([("quote.test", 7709)])
+
+    def call(method, start, count, *, allow_none):
+        """接收同站请求，按测试提供的起始位置返回模拟页。"""
+        assert method == "get_board_quote_page"
+        assert count == 80
+        assert allow_none is True
+        return fetch_page(start)
+
+    pool.call_current_host = call
+    client.std_pool = pool
+    return client.get_board_quote_rows_parallel(80, workers=1)
+
+
 def test_stock_stat_short_board_page_is_terminal():
     """输入 054B 短页。输出不再请求后继空页，保留已拉取股票。"""
-    client = UnifiedTdxClient.__new__(UnifiedTdxClient)
-    board_starts: list[int] = []
+    board_starts = []
 
-    def pool_call(_pool, method, *args, **kwargs):
-        assert kwargs == {"_host_group": "szshbj"}
-        if method == "get_board_quote_page":
-            start = int(args[0])
-            board_starts.append(start)
-            if start != 0:
-                raise AssertionError("054B 短页后不应再请求")
-            return [{"market": 1, "code": "600000", "price": 10.0}]
-        raise AssertionError(f"未预期的方法: {method}")
+    def fetch_page(start):
+        board_starts.append(start)
+        if start != 0:
+            raise AssertionError("054B 短页后不应再请求")
+        return [{"market": 1, "code": "600000", "price": 10.0}]
 
-    client.std_pool = object()
-    client._pool_call_allow_none = pool_call
-    client._record_failure = lambda *args: None
-    result = client.get_board_quote_rows(80)
+    result = _get_board_quote_rows(fetch_page)
     assert board_starts == [0]
     assert len(result) == 1
 
@@ -124,45 +133,21 @@ def test_stock_stat_explicit_host_group_is_applied_inside_pool_call():
 
 def test_stock_stat_board_none_is_failure_but_empty_page_is_normal():
     """输入 None 与空页。输出前者报错、后者正常结束，避免静默残缺。"""
-    client = UnifiedTdxClient.__new__(UnifiedTdxClient)
-    client.std_pool = object()
-    client._record_failure = lambda *args: None
-
-    def empty_or_none_call(result):
-        def call(*_args, **kwargs):
-            assert kwargs == {"_host_group": "szshbj"}
-            return result
-
-        return call
-
-    client._pool_call_allow_none = empty_or_none_call(None)
     with pytest.raises(RuntimeError, match="None"):
-        client.get_board_quote_rows(80)
-
-    client._pool_call_allow_none = empty_or_none_call([])
-    assert client.get_board_quote_rows(80) == []
+        _get_board_quote_rows(lambda start: None)
+    assert _get_board_quote_rows(lambda start: []) == []
 
 
 def test_stock_stat_suspended_quote_is_normal_row():
     """输入现价与成交量为 0 的停牌形态。输出仍纳入股票集。"""
-    client = UnifiedTdxClient.__new__(UnifiedTdxClient)
-    client.std_pool = object()
-    client._record_failure = lambda *args: None
-
-    def suspended_call(*_args, **kwargs):
-        assert kwargs == {"_host_group": "szshbj"}
-        return [
-            {
-                "market": 0,
-                "code": "002667",
-                "price": 0.0,
-                "last_close": 22.19,
-                "vol": 0,
-            }
-        ]
-
-    client._pool_call_allow_none = suspended_call
-    rows = client.get_board_quote_rows(80)
+    suspended = {
+        "market": 0,
+        "code": "002667",
+        "price": 0.0,
+        "last_close": 22.19,
+        "vol": 0,
+    }
+    rows = _get_board_quote_rows(lambda start: [suspended])
     assert [row["code"] for row in rows] == ["002667"]
 
 

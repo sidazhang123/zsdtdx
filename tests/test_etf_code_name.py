@@ -4,7 +4,7 @@
 
 职责：
 1. 离线验收 get_etf_code_name_map 名称 include/drop 与 399 排除。
-2. 确认 A 股口径 _is_a_share_std 未因 ETF 配置变宽。
+2. 确认 A 股口径 _is_listed_std_stock 未因 ETF 配置变宽。
 
 边界：
 1. 不访问网络；mock 远程名称记录。
@@ -75,7 +75,7 @@ def test_get_etf_code_name_map_include_drop_and_prefix():
 def test_a_share_std_unchanged_by_etf_rules():
     """输入：mock 客户端。输出：断言。用途：15/51 段仍非 A 股。边界：离线。"""
     client = _etf_client()
-    assert client._is_a_share_std(0, "000001") is True
-    assert client._is_a_share_std(0, "159915") is False
-    assert client._is_a_share_std(1, "510300") is False
+    assert client._is_listed_std_stock(0, "000001") is True
+    assert client._is_listed_std_stock(0, "159915") is False
+    assert client._is_listed_std_stock(1, "510300") is False
     assert client._is_listed_std_stock(0, "159915") is False

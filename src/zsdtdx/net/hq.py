@@ -2,7 +2,7 @@
 模块：`hq.py`。
 
 职责：
-1. 封装标准行情协议命令，向上层提供证券、指数、F10、财务和板块文件请求。
+1. 封装标准行情协议命令，向上层提供证券、指数、F10、除权股本、财务和板块文件请求。
 2. 为每个公开方法创建对应 parser，并通过同一 socket client 完成调用。
 
 边界：
@@ -14,28 +14,19 @@
 
 from collections import OrderedDict
 
-import pandas as pd
-
 from zsdtdx.net.base_socket_client import BaseSocketClient, update_last_ack_time
 from zsdtdx.params import TDXParams
+from zsdtdx.parser.get_block_bars import GetBlockBarsCmd
+from zsdtdx.parser.get_board_quote_page import GetBoardQuotePageCmd
 from zsdtdx.parser.get_company_info_category import GetCompanyInfoCategory
 from zsdtdx.parser.get_company_info_content import GetCompanyInfoContent
-from zsdtdx.parser.get_board_quote_page import GetBoardQuotePageCmd
 from zsdtdx.parser.get_finance_info_batch import GetFinanceInfoBatchCmd
-from zsdtdx.parser.get_history_minute_time_data import GetHistoryMinuteTimeData
-from zsdtdx.parser.get_history_transaction_data import GetHistoryTransactionData
-from zsdtdx.parser.get_block_bars import GetBlockBarsCmd
 from zsdtdx.parser.get_index_bars import GetIndexBarsCmd
-from zsdtdx.parser.get_minute_time_data import GetMinuteTimeData
 from zsdtdx.parser.get_report_file import GetReportFile, GetReportFileMeta
 from zsdtdx.parser.get_security_bars import GetSecurityBarsCmd
-from zsdtdx.parser.get_security_count import GetSecurityCountCmd
 from zsdtdx.parser.get_security_list import GetSecurityList
-from zsdtdx.parser.get_security_quotes import GetSecurityQuotesCmd
-from zsdtdx.parser.get_transaction_data import GetTransactionData
-from zsdtdx.parser.get_xdxr_info import GetXdXrInfo
+from zsdtdx.parser.get_xdxr_info import GetXdXrInfoBatch
 from zsdtdx.parser.setup_commands import SetupCmd1, SetupCmd2, SetupCmd3
-from zsdtdx.util.helper import std_stock_market
 
 
 class TdxHq_API(BaseSocketClient):
@@ -159,64 +150,6 @@ class TdxHq_API(BaseSocketClient):
         return cmd.call_api()
 
     @update_last_ack_time
-    def get_security_quotes(
-        self,
-        all_stock,
-        code=None,
-        *,
-        security_type=None,
-        decimal_point=None,
-    ):
-        """
-        支持 market/code 兼容调用，也支持手工指定稳定的品种价格精度。
-
-        get_security_quotes(market, code )
-        get_security_quotes((market, code))
-        get_security_quotes([(market1, code1), (market2, code2)] )
-        get_security_quotes([(market, code)], security_type="fund")
-        get_security_quotes([(market, code, 4)])
-
-        :param all_stock （market, code) 的数组
-        :param code{optional} code to query
-        :param security_type{optional} stock/index/fund/convertible_bond
-        :param decimal_point{optional} 同精度批次的显式小数位
-        :return:
-        """
-
-        if code is not None:
-            all_stock = [(all_stock, code)]
-        elif (
-            (isinstance(all_stock, list) or isinstance(all_stock, tuple))
-            and len(all_stock) == 2
-            and type(all_stock[0]) is int
-        ):
-            all_stock = [all_stock]
-
-        cmd = GetSecurityQuotesCmd(self.client, lock=self.lock)
-        cmd.setParams(
-            all_stock,
-            security_type=security_type,
-            decimal_point=decimal_point,
-        )
-        return cmd.call_api()
-
-    @update_last_ack_time
-    def get_security_count(self, market):
-        """
-        输入：
-        1. market: 输入参数，约束以协议定义与函数实现为准。
-        输出：
-        1. 返回值语义由函数实现定义；无返回时为 `None`。
-        用途：
-        1. 执行 `get_security_count` 对应的协议处理、数据解析或调用适配逻辑。
-        边界条件：
-        1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-        """
-        cmd = GetSecurityCountCmd(self.client, lock=self.lock)
-        cmd.setParams(market)
-        return cmd.call_api()
-
-    @update_last_ack_time
     def get_security_list(self, market, start, count=None):
         """
         输入：
@@ -232,80 +165,6 @@ class TdxHq_API(BaseSocketClient):
         """
         cmd = GetSecurityList(self.client, lock=self.lock)
         cmd.setParams(market, start, count)
-        return cmd.call_api()
-
-    @update_last_ack_time
-    def get_minute_time_data(self, market, code):
-        """
-        输入：
-        1. market: 输入参数，约束以协议定义与函数实现为准。
-        2. code: 输入参数，约束以协议定义与函数实现为准。
-        输出：
-        1. 返回值语义由函数实现定义；无返回时为 `None`。
-        用途：
-        1. 执行 `get_minute_time_data` 对应的协议处理、数据解析或调用适配逻辑。
-        边界条件：
-        1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-        """
-        cmd = GetMinuteTimeData(self.client, lock=self.lock)
-        cmd.setParams(market, code)
-        return cmd.call_api()
-
-    @update_last_ack_time
-    def get_history_minute_time_data(self, market, code, date):
-        """
-        输入：
-        1. market: 输入参数，约束以协议定义与函数实现为准。
-        2. code: 输入参数，约束以协议定义与函数实现为准。
-        3. date: 输入参数，约束以协议定义与函数实现为准。
-        输出：
-        1. 返回值语义由函数实现定义；无返回时为 `None`。
-        用途：
-        1. 执行 `get_history_minute_time_data` 对应的协议处理、数据解析或调用适配逻辑。
-        边界条件：
-        1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-        """
-        cmd = GetHistoryMinuteTimeData(self.client, lock=self.lock)
-        cmd.setParams(market, code, date)
-        return cmd.call_api()
-
-    @update_last_ack_time
-    def get_transaction_data(self, market, code, start, count):
-        """
-        输入：
-        1. market: 输入参数，约束以协议定义与函数实现为准。
-        2. code: 输入参数，约束以协议定义与函数实现为准。
-        3. start: 输入参数，约束以协议定义与函数实现为准。
-        4. count: 输入参数，约束以协议定义与函数实现为准。
-        输出：
-        1. 返回值语义由函数实现定义；无返回时为 `None`。
-        用途：
-        1. 执行 `get_transaction_data` 对应的协议处理、数据解析或调用适配逻辑。
-        边界条件：
-        1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-        """
-        cmd = GetTransactionData(self.client, lock=self.lock)
-        cmd.setParams(market, code, start, count)
-        return cmd.call_api()
-
-    @update_last_ack_time
-    def get_history_transaction_data(self, market, code, start, count, date):
-        """
-        输入：
-        1. market: 输入参数，约束以协议定义与函数实现为准。
-        2. code: 输入参数，约束以协议定义与函数实现为准。
-        3. start: 输入参数，约束以协议定义与函数实现为准。
-        4. count: 输入参数，约束以协议定义与函数实现为准。
-        5. date: 输入参数，约束以协议定义与函数实现为准。
-        输出：
-        1. 返回值语义由函数实现定义；无返回时为 `None`。
-        用途：
-        1. 执行 `get_history_transaction_data` 对应的协议处理、数据解析或调用适配逻辑。
-        边界条件：
-        1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-        """
-        cmd = GetHistoryTransactionData(self.client, lock=self.lock)
-        cmd.setParams(market, code, start, count, date)
         return cmd.call_api()
 
     @update_last_ack_time
@@ -349,15 +208,13 @@ class TdxHq_API(BaseSocketClient):
         return cmd.call_api()
 
     @update_last_ack_time
-    def get_xdxr_info(self, market, code):
-        """按市场号和证券代码返回除权及股本事件，未返回记录时为空列表。
+    def get_xdxr_info_batch(self, stocks):
+        """输入 1 至 200 个 (市场号, 代码)，返回一包已声明的除权及股本事件组。
 
-        仅类别 2、3、5、7、8、9、10 提供变动前后股本（万股）。
-        类别 6 的 issue_price（元/股）与 issue_shares_wan（万股）描述本次增发。
-        类别 15 的 songzhuangu 为每十股转增数，股本字段均为 None。
+        每组为 (市场号, 代码, 事件列表)。空列表代表该股无事件，未返回的请求后缀由统一客户端续取。
         """
-        cmd = GetXdXrInfo(self.client, lock=self.lock)
-        cmd.setParams(market, code)
+        cmd = GetXdXrInfoBatch(self.client, lock=self.lock)
+        cmd.setParams(stocks)
         return cmd.call_api()
 
     @update_last_ack_time
@@ -475,62 +332,3 @@ class TdxHq_API(BaseSocketClient):
         if current_downloaded_size != total or len(filecontent) != total:
             return None
         return filecontent
-
-    def get_k_data(self, code, start_date, end_date):
-        # 具体详情参见 https://github.com/rainx/zsdtdx/issues/5
-        # 具体详情参见 https://github.com/rainx/zsdtdx/issues/21
-        """
-        输入：
-        1. code: 输入参数，约束以协议定义与函数实现为准。
-        2. start_date: 输入参数，约束以协议定义与函数实现为准。
-        3. end_date: 输入参数，约束以协议定义与函数实现为准。
-        输出：
-        1. 返回值语义由函数实现定义；无返回时为 `None`。
-        用途：
-        1. 执行 `get_k_data` 对应的协议处理、数据解析或调用适配逻辑。
-        边界条件：
-        1. 最多取 10 页；从最新页向历史翻页，空页或不足 800 条的末页停止。
-        2. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-        """
-
-        def __select_market_code(code):
-            """按纯代码返回标准市场号，股票优先，其他证券沿用原市场规则。"""
-            code = str(code)
-            stock_market = std_stock_market(code)
-            if stock_market is not None:
-                return stock_market
-            if code.startswith(
-                ("5", "6", "9", "126", "110", "201", "202", "203", "204")
-            ):
-                return TDXParams.MARKET_SH
-            return TDXParams.MARKET_SZ
-
-        # https://github.com/rainx/zsdtdx/issues/33
-        market = __select_market_code(code)
-        pages = []
-        page_size = int(TDXParams.MAX_KLINE_COUNT)
-        for page_index in range(10):
-            page = self.get_security_bars(
-                TDXParams.KLINE_TYPE_DAILY,
-                market,
-                code,
-                page_index * page_size,
-                page_size,
-            )
-            if not page:
-                break
-            pages.append(self.to_df(page))
-            if len(page) < page_size:
-                break
-        if not pages:
-            return pd.DataFrame()
-        # 服务端 start=0 为最新页；倒序拼页后再按日期筛选，保持历史输出顺序。
-        data = pd.concat(list(reversed(pages)), axis=0)
-
-        data = (
-            data.assign(date=data["datetime"].apply(lambda x: str(x)[0:10]))
-            .assign(code=str(code))
-            .set_index("date", drop=False, inplace=False)
-            .drop(["datetime"], axis=1)[start_date:end_date]
-        )
-        return data.assign(date=data["date"].apply(lambda x: str(x)[0:10]))

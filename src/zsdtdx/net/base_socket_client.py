@@ -22,9 +22,6 @@ import threading
 import time
 import weakref
 
-import pandas as pd
-
-from zsdtdx.parser.raw_parser import RawParser
 from zsdtdx.util.errors import TdxConnectionError, TdxFunctionCallError
 from zsdtdx.util.log import log
 
@@ -365,22 +362,6 @@ class BaseSocketClient(object):
             "last_api_recv_bytes": self.client.last_api_recv_bytes,
         }
 
-    # for debuging and testing protocol
-    def send_raw_pkg(self, pkg):
-        """
-        输入：
-        1. pkg: 输入参数，约束以协议定义与函数实现为准。
-        输出：
-        1. 返回值语义由函数实现定义；无返回时为 `None`。
-        用途：
-        1. 执行 `send_raw_pkg` 对应的协议处理、数据解析或调用适配逻辑。
-        边界条件：
-        1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-        """
-        cmd = RawParser(self.client, lock=self.lock)
-        cmd.setParams(pkg)
-        return cmd.call_api()
-
     def __enter__(self):
         """
         输入：
@@ -408,25 +389,3 @@ class BaseSocketClient(object):
         1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
         """
         self.close()
-
-    def to_df(self, v):
-        """
-        输入：
-        1. v: 输入参数，约束以协议定义与函数实现为准。
-        输出：
-        1. 返回值语义由函数实现定义；无返回时为 `None`。
-        用途：
-        1. 执行 `to_df` 对应的协议处理、数据解析或调用适配逻辑。
-        边界条件：
-        1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
-        """
-        if isinstance(v, list):
-            return pd.DataFrame(data=v)
-        elif isinstance(v, dict):
-            return pd.DataFrame(
-                data=[
-                    v,
-                ]
-            )
-        else:
-            return pd.DataFrame(data=[{"value": v}])

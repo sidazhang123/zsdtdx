@@ -74,6 +74,7 @@ from zsdtdx.parser.infoharbor_block import (
     read_zip_entry,
 )
 from zsdtdx.parser.get_finance_info_batch import MAX_FINANCE_INFO_BATCH
+from zsdtdx.parser.get_xdxr_info import MAX_XDXR_BATCH
 from zsdtdx.parser.stock_regions import (
     build_stock_region_map,
     merge_stock_regions,
@@ -1183,13 +1184,11 @@ class PersistentFailoverPool:
             data = {
                 "api": None,
                 "active_index": -1,
-                "preferred_index": -1,
                 "socket_read_deadline": None,
                 "socket_read_timeout_override": None,
             }
             self._local.data = data
         else:
-            data.setdefault("preferred_index", -1)
             data.setdefault("socket_read_deadline", None)
             data.setdefault("socket_read_timeout_override", None)
 
@@ -1312,13 +1311,10 @@ class PersistentFailoverPool:
             if active_host in self._eligible_host_set():
                 return True
             self.reset_thread_connection(reconnect=False)
-        preferred_index = int(thread_data.get("preferred_index", -1) or -1)
         allowed = self._eligible_host_set()
-        indexes = [index for index, host in enumerate(self.hosts) if host in allowed]
-        if 0 <= preferred_index < len(indexes):
-            indexes.remove(preferred_index)
-            indexes.insert(0, preferred_index)
-        for index in indexes:
+        for index, host in enumerate(self.hosts):
+            if host not in allowed:
+                continue
             if _attempt_aborted():
                 return False
             if self._connect_to_index(index):
@@ -1328,23 +1324,6 @@ class PersistentFailoverPool:
     def ensure_connected(self) -> bool:
         """输入无，输出连接是否可用；用于外部预连接；失败返回 False。"""
         return self._ensure_connected()
-
-    def set_thread_preferred_host(self, host: str, port: int) -> bool:
-        """
-        设置当前线程首次建连的首选 host。
-
-        输入：host 与 port。
-        输出：命中当前地址池返回 True，否则 False。
-        边界：不会切断已有连接；首选站失败时仍按原有 failover 顺序尝试其它站。
-        """
-        target = (str(host or "").strip(), int(port))
-        try:
-            index = self.hosts.index(target)
-        except ValueError:
-            return False
-        thread_data = self._get_thread_data()
-        thread_data["preferred_index"] = int(index)
-        return True
 
     def set_thread_socket_read_timeout(self, timeout_seconds: float) -> None:
         """
@@ -1694,17 +1673,6 @@ class PersistentFailoverPool:
             return None
         raise RuntimeError(f"{self.name}.{method_name} 调用失败: {last_exception}")
 
-    def rotate_thread_host(self) -> bool:
-        """
-        当前线程换到下一台可用 host。
-
-        输入：无。
-        输出：至少一台连接成功时为 True。
-        用途：公司信息在当前站正文失败后，整只股票换站重拉目录。
-        边界：只动当前线程；不改变其它线程，也不改变 `call()` 的换站次数。
-        """
-        return bool(self._rotate())
-
     def get_active_host(self) -> str:
         """输入无，输出活跃 host；用于报告；未连接返回空字符串。"""
         thread_data = self._get_thread_data()
@@ -1761,81 +1729,6 @@ class PersistentFailoverPool:
             self._disconnect_api(data.get("api"))
             data["api"] = None
             data["active_index"] = -1
-
-
-class ChunkLocalRowCache:
-    """当前解释器内的 chunk 级行缓存：每次 chunk 入口新建分区，chunk 出口释放。
-
-    设计要点：
-    1. **无锁**：每个 chunk 在一个工作线程内串行访问自己的分区，不跨线程共享可变行缓存。
-    2. **无 free 池**：移除分区软复用，避免跨 chunk 复用 list 槽位的复杂性；分区由 Python GC 在 chunk 结束后回收。
-    3. **接口收敛**：仅保留 `acquire_partition` / `soft_delete`，分别负责获取与释放分区。
-    4. **命中率统计**：partition 保留 `_partition_key/_n/oldest_dt/newest_dt/page_start/fetched_pages`，
-       并用 `history_exhausted` 记录空页或末短页，避免同 chunk 后续任务重复拉末页。
-
-    - cache_rows：有序 list[(dt_key, row)]，按时间升序追加；_n 为有效下标（chunk 内单调递增）。
-    - acquire_partition：返回该 chunk 的私有分区；同一 chunk 内重复 acquire 等价（返回同一对象）。
-    - chunk 内：首次分页填充为写分区（merge 增 _n）；后续 task 命中缓存为读分区（range(_n) 过滤）。
-    - soft_delete：清除分区引用，让 GC 回收；不再有内存复用语义。
-    """
-
-    def __init__(self):
-        # 当前 chunk 持有的分区；每个工作线程一次只处理一个 chunk。
-        # 用 dict 表存 (partition_key -> partition) 以支持理论上的并发；实际只会有 1 个 entry。
-        self._partitions: Dict[str, Dict[str, Any]] = {}
-
-    @staticmethod
-    def _new_partition(partition_key: str) -> Dict[str, Any]:
-        """构造一个空分区，初始化行缓存、时间边界与分页状态。"""
-        return {
-            "cache_rows": [],
-            "_n": 0,
-            "_partition_key": partition_key,
-            "oldest_dt": None,
-            "newest_dt": None,
-            "page_start": 0,
-            "fetched_pages": 0,
-            "history_exhausted": False,
-        }
-
-    def acquire_partition(self, code: str, freq: str) -> Dict[str, Any]:
-        """输入 code/freq，输出 chunk 私有分区。
-
-        输入：
-        1. code/freq: 分区 key 维度。
-        输出：
-        1. 全新或已有的分区 dict（行数、时间边界、分页游标与历史终止状态归零）。
-        用途：
-        1. chunk 入口处调用一次；chunk 内只读/写该对象。
-        边界条件：
-        1. 同 chunk 内对同 (code,freq) 重复 acquire 返回同一分区（幂等）。
-        2. 跨 chunk 之间不复用内存：上一 chunk 的 list 在 soft_delete 后被丢弃。
-        """
-        partition_key = f"{code}|{freq}"
-        existing = self._partitions.get(partition_key)
-        if existing is not None:
-            # 同 chunk 内幂等：复用现有分区但归零分页游标与边界。
-            existing["_n"] = 0
-            existing["oldest_dt"] = None
-            existing["newest_dt"] = None
-            existing["page_start"] = 0
-            existing["fetched_pages"] = 0
-            existing["history_exhausted"] = False
-            return existing
-        partition = self._new_partition(partition_key)
-        self._partitions[partition_key] = partition
-        return partition
-
-    def soft_delete(self, code: str, freq: str) -> None:
-        """chunk 结束：从内部表中移除分区引用，等待 GC 回收。
-
-        输入：code/freq；输出：无。
-        边界：
-        1. 重复调用安全（key 不存在时静默 no-op）。
-        2. 不维护 free 池，删除后由 GC 回收。
-        """
-        partition_key = f"{code}|{freq}"
-        self._partitions.pop(partition_key, None)
 
 
 class _SameHostBoardQuoteError(RuntimeError):
@@ -2072,8 +1965,6 @@ class UnifiedTdxClient:
             "standard_szsh_only": list(std_szsh_only),
             "extended": list(self.ex_pool.hosts),
         }
-        # chunk 级 2D 分区缓存（(code|index_name, freq) → 分区）；股票/指数共用
-        self._shared_chunk_cache = ChunkLocalRowCache()
 
     def _resolve_config_path(self, config_path: Optional[str]) -> Path:
         """输入配置路径，输出可读取绝对路径；支持相对/绝对路径；不存在时抛错。"""
@@ -2250,197 +2141,6 @@ class UnifiedTdxClient:
             except Exception:
                 continue
         raise ValueError(f"非法时间: {value}")
-
-    def _safe_float_no_df(self, value: Any) -> Optional[float]:
-        """输入任意值，输出浮点数或 None；用于无 DataFrame 数值清洗；非法值返回 None。"""
-        try:
-            parsed = float(value)
-        except Exception:
-            return None
-        if math.isnan(parsed):
-            return None
-        return parsed
-
-    def _normalize_task_dict_no_df(self, task: Dict[str, Any]) -> Dict[str, str]:
-        """输入任务字典，输出标准化任务；用于无 DataFrame 链路入口校验；缺字段抛错。"""
-        if not isinstance(task, dict):
-            raise ValueError("task 必须是 dict")
-        code = str(task.get("code", "")).strip()
-        freq = str(task.get("freq", "")).strip().lower()
-        start_time = str(task.get("start_time", "")).strip()
-        end_time = str(task.get("end_time", "")).strip()
-        if code == "":
-            raise ValueError("task.code 不能为空")
-        if freq == "":
-            raise ValueError("task.freq 不能为空")
-        if start_time == "":
-            raise ValueError("task.start_time 不能为空")
-        if end_time == "":
-            raise ValueError("task.end_time 不能为空")
-        self._freq_to_category(freq)
-        normalized = {
-            "code": code,
-            "freq": self._normalize_freq(freq),
-            "start_time": start_time,
-            "end_time": end_time,
-        }
-        route_source = str(task.get("_route_source", "")).strip().lower()
-        if route_source in {"std", "ex"}:
-            normalized["_route_source"] = route_source
-        return normalized
-
-    def _normalize_index_task_payload_no_df(
-        self, task: Dict[str, Any], symbol_field: str = "index_name"
-    ) -> Dict[str, Any]:
-        """输入名称类 K 线任务，输出标准化任务；缺字段或时间非法抛错。"""
-        if not isinstance(task, dict):
-            raise ValueError("task 必须是 dict")
-        field = str(symbol_field or "index_name")
-        symbol = (
-            normalize_block_identity(task.get(field))
-            if field == "block_name"
-            else str(task.get(field, "")).strip()
-        )
-        freq = str(task.get("freq", "")).strip().lower()
-        start_time = str(task.get("start_time", "")).strip()
-        end_time = str(task.get("end_time", "")).strip()
-        if symbol == "":
-            raise ValueError(f"task.{field} 不能为空")
-        if freq == "":
-            raise ValueError("task.freq 不能为空")
-        if start_time == "":
-            raise ValueError("task.start_time 不能为空")
-        if end_time == "":
-            raise ValueError("task.end_time 不能为空")
-
-        self._freq_to_category(freq)
-        start_dt = self._to_datetime_no_df(start_time)
-        end_dt = self._to_datetime_no_df(end_time)
-        if start_dt > end_dt:
-            raise ValueError("start_time 不能晚于 end_time")
-
-        normalized: Dict[str, Any] = {
-            field: symbol,
-            "freq": self._normalize_freq(freq),
-            "start_time": start_time,
-            "end_time": end_time,
-        }
-
-        pre_route_source = str(task.get("_index_route_source", "")).strip().lower()
-        pre_route_code = str(task.get("_index_route_code", "")).strip()
-        pre_route_name = str(task.get("_index_route_name", "")).strip()
-        try:
-            pre_route_market = int(task.get("_index_route_market", -1))
-        except Exception:
-            pre_route_market = -1
-        if (
-            pre_route_source in {"std", "ex"}
-            and pre_route_code != ""
-            and pre_route_market >= 0
-        ):
-            normalized["_route_source"] = pre_route_source
-            normalized["_index_route_source"] = pre_route_source
-            normalized["_index_route_code"] = pre_route_code
-            normalized["_index_route_market"] = pre_route_market
-            if pre_route_name != "":
-                normalized["_index_route_name"] = pre_route_name
-
-        return normalized
-
-    def _fetch_index_rows_for_task_with_route_no_df(
-        self,
-        normalized_task: Dict[str, Any],
-        route: Dict[str, Any],
-        symbol_field: str = "index_name",
-        include_code: bool = True,
-        qfq: bool = True,
-    ) -> List[Dict[str, Any]]:
-        """输入标准化任务和路由，输出指数或板块 K 线；板块路由失败时不改查指数目录。"""
-        symbol = (
-            normalize_block_identity(normalized_task.get(symbol_field))
-            if symbol_field == "block_name"
-            else str(normalized_task.get(symbol_field, "")).strip()
-        )
-        freq = str(normalized_task.get("freq", "")).strip().lower()
-        start_dt = self._to_datetime_no_df(normalized_task.get("start_time"))
-        end_dt = self._to_datetime_no_df(normalized_task.get("end_time"))
-        if start_dt > end_dt:
-            raise ValueError("start_time 不能晚于 end_time")
-        category = self._freq_to_category(freq)
-
-        def _fetch_route_rows(
-            current_route: Dict[str, Any],
-        ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-            source = str(current_route.get("source", "std")).strip().lower()
-            market = int(current_route.get("market", -1))
-            code = str(current_route.get("code", "")).strip()
-            if market < 0 or code == "":
-                raise ValueError(f"指数路由配置非法: {current_route}")
-            page_size = self._kline_page_size(source)
-
-            def _fetch_index_page(start: int) -> Any:
-                if source == "std":
-                    extra = (
-                        {"qfq": bool(qfq)}
-                        if self._is_block_bars_route(current_route)
-                        else {}
-                    )
-                    return self._pool_call_allow_none(
-                        self.std_pool,
-                        self._std_bars_api_name(current_route),
-                        int(category),
-                        int(market),
-                        str(code),
-                        int(start),
-                        int(page_size),
-                        **extra,
-                    )
-                return self._pool_call_allow_none(
-                    self.ex_pool,
-                    "get_instrument_bars",
-                    int(category),
-                    int(market),
-                    str(code),
-                    int(start),
-                    int(page_size),
-                )
-
-            rows = self._paginate_kline_pages(
-                page_size=page_size,
-                start_boundary=start_dt,
-                boundary_mode="no_df",
-                fetch_page=_fetch_index_page,
-            )
-            return {"source": source, "market": market, "code": code}, rows
-
-        resolved_route = dict(route)
-        route_refreshed = False
-        block_bars = self._is_block_bars_route(resolved_route)
-        try:
-            effective_route, raw_rows = _fetch_route_rows(resolved_route)
-        except Exception:
-            if block_bars or route_refreshed:
-                raise
-            resolved_route = self.resolve_index_name(index_name=symbol, refresh=True)
-            route_refreshed = True
-            effective_route, raw_rows = _fetch_route_rows(resolved_route)
-        if not raw_rows and not route_refreshed and not block_bars:
-            resolved_route = self.resolve_index_name(index_name=symbol, refresh=True)
-            route_refreshed = True
-            effective_route, raw_rows = _fetch_route_rows(resolved_route)
-
-        return self._normalize_index_kline_rows(
-            rows=raw_rows,
-            index_name=symbol
-            if symbol_field == "block_name"
-            else str(resolved_route.get("name", symbol)),
-            route_code=str(effective_route.get("code", "")),
-            freq=freq,
-            start_dt=start_dt,
-            end_dt=end_dt,
-            name_field=symbol_field,
-            include_code=include_code,
-        )
 
     def _ensure_ex_market_name_map_no_df(self):
         """输入无，输出无；用于无 DataFrame 路径补充扩展市场映射；失败时保持现状。"""
@@ -2635,309 +2335,6 @@ class UnifiedTdxClient:
             start += len(raw_page)
         return out_rows
 
-    def _dt_key_for_raw_kline_row(self, row: Dict[str, Any]) -> Optional[str]:
-        """输入原始 K 线行，输出与 `_normalize_stock_kline_rows` 一致的 datetime 文本键；非法返回 None。"""
-        try:
-            parsed_dt = self._to_datetime_no_df(row.get("datetime"))
-        except Exception:
-            return None
-        return parsed_dt.strftime("%Y-%m-%d %H:%M:%S")
-
-    def _normalize_stock_kline_rows(
-        self,
-        rows: List[Dict[str, Any]],
-        source: str,
-        market: int,
-        code: str,
-        freq: str,
-        start_dt: dt.datetime,
-        end_dt: dt.datetime,
-    ) -> List[Dict[str, Any]]:
-        """P2: numpy 向量化时间过滤/排序；仅使用 socket 层 datetime/_ts，不解析 year/month/day/hour/minute。"""
-        if not rows:
-            return []
-        import numpy as np
-
-        n = len(rows)
-        source_key = str(source).strip().lower()
-        normalized_freq = self._normalize_freq(freq)
-        prefixed_code = self._stock_code_with_prefix_no_df(
-            source=source, market=market, code=code
-        )
-
-        timestamps = np.empty(n, dtype=np.int64)
-        opens = np.empty(n, dtype=np.float64)
-        closes = np.empty(n, dtype=np.float64)
-        highs = np.empty(n, dtype=np.float64)
-        lows = np.empty(n, dtype=np.float64)
-        volumes = np.empty(n, dtype=np.float64)
-        amounts = np.empty(n, dtype=np.float64)
-        datetime_texts = np.empty(n, dtype=object)
-        valid_mask = np.ones(n, dtype=bool)
-
-        for i, row in enumerate(rows):
-            if not isinstance(row, dict):
-                valid_mask[i] = False
-                continue
-            ts = row.get("_ts")
-            dt_raw = row.get("datetime")
-            if ts is not None:
-                timestamps[i] = int(ts)
-                datetime_texts[i] = str(dt_raw).strip() if dt_raw else None
-            else:
-                try:
-                    parsed_dt = self._to_datetime_no_df(dt_raw)
-                    timestamps[i] = int(parsed_dt.timestamp())
-                    datetime_texts[i] = parsed_dt.strftime("%Y-%m-%d %H:%M:%S")
-                except Exception:
-                    valid_mask[i] = False
-                    continue
-            opens[i] = float(row.get("open") or 0)
-            closes[i] = float(row.get("close") or 0)
-            highs[i] = float(row.get("high") or 0)
-            lows[i] = float(row.get("low") or 0)
-            vol_v = float(row.get("vol") or 0)
-            trade_v = float(row.get("trade") or 0)
-            volumes[i] = vol_v if vol_v else trade_v
-            amounts[i] = float(row.get("amount") or 0)
-
-        if not valid_mask.any():
-            return []
-
-        ts_start = int(start_dt.timestamp())
-        ts_end = int(end_dt.timestamp())
-        valid_mask &= (timestamps >= ts_start) & (timestamps <= ts_end)
-        if not valid_mask.any():
-            return []
-
-        idx = np.where(valid_mask)[0]
-        timestamps = timestamps[idx]
-        opens = opens[idx]
-        closes = closes[idx]
-        highs = highs[idx]
-        lows = lows[idx]
-        volumes = volumes[idx]
-        amounts = amounts[idx]
-        datetime_texts = datetime_texts[idx]
-
-        _, unique_idx = np.unique(timestamps, return_index=True)
-        sort_order = np.argsort(timestamps[unique_idx])
-        final_idx = unique_idx[sort_order]
-
-        timestamps = timestamps[final_idx]
-        opens = opens[final_idx]
-        closes = closes[final_idx]
-        highs = highs[final_idx]
-        lows = lows[final_idx]
-        volumes = volumes[final_idx]
-        amounts = amounts[final_idx]
-        datetime_texts = datetime_texts[final_idx]
-
-        out = []
-        for i in range(len(timestamps)):
-            ts = int(timestamps[i])
-            dt_str = datetime_texts[i]
-            if not dt_str:
-                # parser 已写入 YYYY-MM-DD HH:MM:SS（秒位固定 :00）；此分支仅在 _ts 存在而 datetime 缺失时触发，
-                # 强制按同一 schema 生成，避免与 socket 层输出不一致。
-                dt_str = dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
-            out.append(
-                {
-                    "code": prefixed_code,
-                    "freq": normalized_freq,
-                    "open": float(opens[i]),
-                    "close": float(closes[i]),
-                    "high": float(highs[i]),
-                    "low": float(lows[i]),
-                    "volume": int(volumes[i]),
-                    "amount": max(0, int(amounts[i]))
-                    if source_key == "ex"
-                    else int(amounts[i]),
-                    "datetime": dt_str,
-                }
-            )
-        return out
-
-    def _index_route_fingerprint(self, route: Dict[str, Any]) -> str:
-        """输入路由字典，输出 source:market:code 指纹；用于 chunk 分区失效判断。"""
-        source = str(route.get("source", "")).strip().lower()
-        try:
-            market = int(route.get("market", -1))
-        except Exception:
-            market = -1
-        code = str(route.get("code", "")).strip()
-        fingerprint = f"{source}:{market}:{code}"
-        if self._is_block_bars_route(route):
-            fingerprint = f"{fingerprint}:block"
-        return fingerprint
-
-    def _reset_index_chunk_partition(self, partition: Dict[str, Any]) -> None:
-        """
-        输入：chunk 分区字典。
-        输出：无；原地清空指数分页缓存状态。
-        用途：路由变更或强制失效时重置分区。
-        边界条件：不释放 cache_rows 底层列表，仅归零 _n 与游标。
-        """
-        partition["_n"] = 0
-        partition["oldest_dt"] = None
-        partition["newest_dt"] = None
-        partition["page_start"] = 0
-        partition["fetched_pages"] = 0
-        partition["history_exhausted"] = False
-        partition["_route_fp"] = ""
-
-    def _ensure_index_chunk_route_valid(
-        self, partition: Dict[str, Any], route: Dict[str, Any]
-    ) -> None:
-        """
-        输入：chunk 分区与当前路由。
-        输出：无；若路由指纹变化则清空分区缓存。
-        用途：避免混用旧 market/code 的 bar。
-        边界条件：首次写入 _route_fp 时不重置。
-        """
-        fp = self._index_route_fingerprint(route)
-        old_fp = str(partition.get("_route_fp", "") or "").strip()
-        if old_fp != "" and old_fp != fp:
-            self._reset_index_chunk_partition(partition)
-        partition["_route_fp"] = fp
-
-    def _normalize_index_kline_rows(
-        self,
-        rows: List[Dict[str, Any]],
-        index_name: str,
-        route_code: str,
-        freq: str,
-        start_dt: dt.datetime,
-        end_dt: dt.datetime,
-        name_field: str = "index_name",
-        include_code: bool = True,
-    ) -> List[Dict[str, Any]]:
-        """
-        输入：原始 K 线行、名称/代码/频率与时间窗。
-        输出：标准化 K 线 dict 列表。名称字段由 name_field 决定。
-        用途：chunk 窗口过滤阶段批量归一化。
-        边界条件：无有效行时返回 []；include_code 为 False 时不写代码字段。
-        """
-        if not rows:
-            return []
-        import numpy as np
-
-        n = len(rows)
-        normalized_freq = self._normalize_freq(freq)
-        route_name = (
-            normalize_block_identity(index_name)
-            if name_field == "block_name"
-            else str(index_name).strip()
-        )
-        route_code_text = str(route_code).strip()
-
-        timestamps = np.empty(n, dtype=np.int64)
-        opens = np.empty(n, dtype=np.float64)
-        closes = np.empty(n, dtype=np.float64)
-        highs = np.empty(n, dtype=np.float64)
-        lows = np.empty(n, dtype=np.float64)
-        volumes = np.empty(n, dtype=np.float64)
-        amounts = np.empty(n, dtype=np.float64)
-        datetime_texts = np.empty(n, dtype=object)
-        valid_mask = np.ones(n, dtype=bool)
-
-        for i, row in enumerate(rows):
-            if not isinstance(row, dict):
-                valid_mask[i] = False
-                continue
-            ts = row.get("_ts")
-            dt_raw = row.get("datetime")
-            if ts is not None:
-                timestamps[i] = int(ts)
-                datetime_texts[i] = str(dt_raw).strip() if dt_raw else None
-            else:
-                try:
-                    parsed_dt = self._to_datetime_no_df(dt_raw)
-                    timestamps[i] = int(parsed_dt.timestamp())
-                    datetime_texts[i] = parsed_dt.strftime("%Y-%m-%d %H:%M:%S")
-                except Exception:
-                    valid_mask[i] = False
-                    continue
-            open_v = self._safe_float_no_df(row.get("open"))
-            close_v = self._safe_float_no_df(row.get("close"))
-            high_v = self._safe_float_no_df(row.get("high"))
-            low_v = self._safe_float_no_df(row.get("low"))
-            if open_v is None or close_v is None or high_v is None or low_v is None:
-                valid_mask[i] = False
-                continue
-            opens[i] = open_v
-            closes[i] = close_v
-            highs[i] = high_v
-            lows[i] = low_v
-            vol_v = self._safe_float_no_df(row.get("vol"))
-            trade_v = self._safe_float_no_df(row.get("trade"))
-            volumes[i] = (
-                vol_v
-                if vol_v is not None
-                else (trade_v if trade_v is not None else 0.0)
-            )
-            amount_v = self._safe_float_no_df(row.get("amount"))
-            amounts[i] = amount_v if amount_v is not None else 0.0
-
-        if not valid_mask.any():
-            return []
-
-        ts_start = int(start_dt.timestamp())
-        ts_end = int(end_dt.timestamp())
-        valid_mask &= (timestamps >= ts_start) & (timestamps <= ts_end)
-        if not valid_mask.any():
-            return []
-
-        idx = np.where(valid_mask)[0]
-        timestamps = timestamps[idx]
-        opens = opens[idx]
-        closes = closes[idx]
-        highs = highs[idx]
-        lows = lows[idx]
-        volumes = volumes[idx]
-        amounts = amounts[idx]
-        datetime_texts = datetime_texts[idx]
-
-        _, unique_idx = np.unique(timestamps, return_index=True)
-        sort_order = np.argsort(timestamps[unique_idx])
-        final_idx = unique_idx[sort_order]
-
-        timestamps = timestamps[final_idx]
-        opens = opens[final_idx]
-        closes = closes[final_idx]
-        highs = highs[final_idx]
-        lows = lows[final_idx]
-        volumes = volumes[final_idx]
-        amounts = amounts[final_idx]
-        datetime_texts = datetime_texts[final_idx]
-
-        out: List[Dict[str, Any]] = []
-        for i in range(len(timestamps)):
-            ts = int(timestamps[i])
-            dt_str = datetime_texts[i]
-            if not dt_str:
-                # parser 已写入 YYYY-MM-DD HH:MM:SS（秒位固定 :00）；fallback 强制按同一 schema 生成。
-                dt_str = dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
-            item = {
-                name_field: route_name,
-                "freq": normalized_freq,
-                "open": float(opens[i]),
-                "close": float(closes[i]),
-                "high": float(highs[i]),
-                "low": float(lows[i]),
-                "volume": int(volumes[i]),
-                "amount": int(amounts[i]),
-                "datetime": dt_str,
-            }
-            if include_code:
-                item = {
-                    name_field: route_name,
-                    "code": route_code_text,
-                    **{key: item[key] for key in item if key != name_field},
-                }
-            out.append(item)
-        return out
-
     def _fetch_raw_kline_rows(
         self,
         *,
@@ -2978,66 +2375,6 @@ class UnifiedTdxClient:
             ),
         )
 
-    def _fetch_std_kline_rows(
-        self,
-        market: int,
-        code: str,
-        category: int,
-        freq: str,
-        start_dt: dt.datetime,
-        end_dt: dt.datetime,
-        qfq: Optional[bool] = None,
-    ) -> List[Dict[str, Any]]:
-        """输入标准行情参数，输出标准化K线列表；空页、短页或时间边界结束。"""
-        rows = self._fetch_raw_kline_rows(
-            source="std",
-            market=market,
-            code=code,
-            category=category,
-            start_boundary=start_dt,
-            boundary_mode="no_df",
-            qfq=self._standard_kline_qfq(qfq),
-        )
-        return self._normalize_stock_kline_rows(
-            rows=rows,
-            source="std",
-            market=int(market),
-            code=str(code),
-            freq=freq,
-            start_dt=start_dt,
-            end_dt=end_dt,
-        )
-
-    def _fetch_ex_kline_rows(
-        self,
-        market: int,
-        code: str,
-        category: int,
-        freq: str,
-        start_dt: dt.datetime,
-        end_dt: dt.datetime,
-        qfq: Optional[bool] = None,
-    ) -> List[Dict[str, Any]]:
-        """输入扩展行情参数，输出标准化K线列表；空页、短页或时间边界结束。"""
-        rows = self._fetch_raw_kline_rows(
-            source="ex",
-            market=market,
-            code=code,
-            category=category,
-            start_boundary=start_dt,
-            boundary_mode="no_df",
-            qfq=self._standard_kline_qfq(qfq),
-        )
-        return self._normalize_stock_kline_rows(
-            rows=rows,
-            source="ex",
-            market=int(market),
-            code=str(code),
-            freq=freq,
-            start_dt=start_dt,
-            end_dt=end_dt,
-        )
-
     def _fetch_kline_page_rows_no_df(
         self,
         *,
@@ -3059,7 +2396,7 @@ class UnifiedTdxClient:
         输出：
         1. 原始行字典列表。
         用途：
-        1. 为 chunk 级缓存路径提供统一分页抓取入口，并统计网络页调用次数。
+        1. 为客户端 DataFrame 接口提供单页原始行，分片任务另走列式分页。
         分页语义（socket 实测，见 tests/manual/probe_kline_pagination_direction.py）：
         1. start=0 从「当前最新」一段 bar 起取；start+=len(page) 向更早历史翻页（下一页整体更旧）。
         2. 单页内时间为升序：page[0] 为本页最老，page[-1] 为本页最新；停止条件用 page[0] 与任务 start_time 比较。
@@ -3092,718 +2429,6 @@ class UnifiedTdxClient:
             )
             return list(rows or [])
         raise ValueError(f"不支持的 source: {source}")
-
-    def _fetch_index_kline_page_rows_no_df(
-        self,
-        *,
-        route: Dict[str, Any],
-        category: int,
-        start: int,
-        page_size: int,
-        qfq: bool = True,
-    ) -> List[Dict[str, Any]]:
-        """
-        按分页偏移抓取单页指数原始 K 线。
-
-        输入：
-        1. route: 指数路由（source/market/code）。
-        2. category/start/page_size: TDX 分页参数。
-        3. qfq: 板块指数前复权开关（普通指数忽略）。
-        输出：
-        1. 原始行字典列表。
-        用途：
-        1. 为指数 chunk 级缓存提供统一分页入口。
-        边界条件：
-        1. 路由非法时抛 ValueError；空页返回 []。
-        """
-        source_key = str(route.get("source", "std")).strip().lower()
-        market = int(route.get("market", -1))
-        code = str(route.get("code", "")).strip()
-        if market < 0 or code == "":
-            raise ValueError(f"指数路由配置非法: {route}")
-        if source_key == "std":
-            extra = {"qfq": bool(qfq)} if self._is_block_bars_route(route) else {}
-            rows = self._pool_call_allow_none(
-                self.std_pool,
-                self._std_bars_api_name(route),
-                int(category),
-                int(market),
-                str(code),
-                int(start),
-                int(page_size),
-                **extra,
-            )
-            return list(rows or [])
-        if source_key == "ex":
-            rows = self._pool_call_allow_none(
-                self.ex_pool,
-                "get_instrument_bars",
-                int(category),
-                int(market),
-                str(code),
-                int(start),
-                int(page_size),
-            )
-            return list(rows or [])
-        raise ValueError(f"不支持的 source: {source_key}")
-
-    def _merge_chunk_cache_page_rows(
-        self,
-        *,
-        page_rows: List[Dict[str, Any]],
-        cache_rows: list,
-        _n_ref: Optional[list] = None,  # [_n] — mutable int via single-element list
-    ) -> Tuple[Optional[dt.datetime], Optional[dt.datetime]]:
-        """Append page rows to cache_rows, bump _n. Return (page_oldest_dt, page_newest_dt).
-
-        TDX 分页按 offset 不重叠；页内时间为升序（page[0] 最老、page[-1] 最新）。
-        start 增大表示向更早历史翻页（见 tests/manual/probe_kline_pagination_direction.py 实测）。
-        Overwrites at cache_rows[_n] if within existing allocation, else .append().
-        """
-        oldest_dt: Optional[dt.datetime] = None
-        newest_dt: Optional[dt.datetime] = None
-        _n = _n_ref[0] if _n_ref else len(cache_rows)
-        for row in page_rows or []:
-            if not isinstance(row, dict):
-                continue
-            try:
-                parsed_dt = self._to_datetime_no_df(row.get("datetime"))
-            except Exception:
-                continue
-            item = (parsed_dt, dict(row))
-            if _n < len(cache_rows):
-                cache_rows[_n] = item
-            else:
-                cache_rows.append(item)
-            _n += 1
-            if oldest_dt is None or parsed_dt < oldest_dt:
-                oldest_dt = parsed_dt
-            if newest_dt is None or parsed_dt > newest_dt:
-                newest_dt = parsed_dt
-        if _n_ref:
-            _n_ref[0] = _n
-        return (oldest_dt, newest_dt)
-
-    def _fetch_rows_for_task_with_route_no_df(
-        self,
-        *,
-        normalized_task: Dict[str, str],
-        normalized_code: str,
-        route: Dict[str, Any],
-        qfq: Optional[bool] = None,
-    ) -> List[Dict[str, Any]]:
-        """
-        输入已标准化任务和已解析路由，输出任务K线列表；用于 chunk 执行复用路由结果。
-
-        输入：
-        1. normalized_task: 标准化任务字典。
-        2. normalized_code: 标准化股票代码。
-        3. route: 已解析路由字典。
-        输出：
-        1. 标准化后的K线字典列表。
-        用途：
-        1. 避免同 chunk 内重复解析 code 路由。
-        边界条件：
-        1. start_time 晚于 end_time 时抛 ValueError。
-        """
-        freq = str(normalized_task["freq"])
-        category = self._freq_to_category(freq)
-        start_dt = self._to_datetime_no_df(normalized_task["start_time"])
-        end_dt = self._to_datetime_no_df(normalized_task["end_time"])
-        if start_dt > end_dt:
-            raise ValueError("start_time 不能晚于 end_time")
-        if route["source"] == "std":
-            return self._fetch_std_kline_rows(
-                market=int(route["market"]),
-                code=str(normalized_code),
-                category=category,
-                freq=freq,
-                start_dt=start_dt,
-                end_dt=end_dt,
-                qfq=qfq,
-            )
-        return self._fetch_ex_kline_rows(
-            market=int(route["market"]),
-            code=str(normalized_code),
-            category=category,
-            freq=freq,
-            start_dt=start_dt,
-            end_dt=end_dt,
-            qfq=qfq,
-        )
-
-    def get_stock_kline_rows_for_chunk_tasks(
-        self,
-        tasks: List[Dict[str, Any]],
-        enable_cache: bool,
-        qfq: bool = True,
-    ) -> Dict[str, Any]:
-        """
-        执行同 `code+freq` 的 chunk 任务并返回逐任务结果。
-
-        输入：
-        1. tasks: 任务列表，元素至少包含 code/freq/start_time/end_time。
-        2. enable_cache: 是否启用 chunk 级轻量缓存。
-        3. qfq: True 前复权，False 不复权。
-        输出：
-        1. 结果字典：{"results":[{"task","rows","error"}...], "chunk_hit_tasks", "chunk_network_page_calls"}。
-        用途：
-        1. 在 chunk 内按 `start_time` 升序执行任务，尽量复用前序任务已拉取的原始 bar 缓存。
-        边界条件：
-        1. 若任务不属于同一 code+freq，直接抛 ValueError。
-        2. `chunk_network_page_calls` 统计的是分页请求次数；发生分页时会累计多次。
-        """
-        raw_tasks = list(tasks or [])
-        if not raw_tasks:
-            return {"results": [], "chunk_hit_tasks": 0, "chunk_network_page_calls": 0}
-
-        normalized_tasks: List[Dict[str, str]] = []
-        for item in raw_tasks:
-            normalized_tasks.append(self._normalize_task_dict_no_df(item))
-
-        base_code = str(normalized_tasks[0]["code"]).strip()
-        base_freq = str(normalized_tasks[0]["freq"]).strip()
-        for task in normalized_tasks[1:]:
-            if (
-                str(task["code"]).strip() != base_code
-                or str(task["freq"]).strip() != base_freq
-            ):
-                raise ValueError("chunk 任务必须属于同一 code+freq")
-
-        ordered_tasks = sorted(
-            list(enumerate(normalized_tasks)),
-            key=lambda item: (
-                self._to_datetime_no_df(item[1]["start_time"]),
-                self._to_datetime_no_df(item[1]["end_time"]),
-                int(item[0]),
-            ),
-        )
-        task_items = [dict(item[1]) for item in ordered_tasks]
-
-        route_source = str(task_items[0].get("_route_source", "")).strip().lower()
-        normalized_code, route = self._resolve_stock_route_no_df(
-            base_code,
-            base_freq,
-            route_source=route_source if route_source in {"std", "ex"} else None,
-        )
-        if not bool(enable_cache):
-            results: List[Dict[str, Any]] = []
-            for task in task_items:
-                try:
-                    rows = self._fetch_rows_for_task_with_route_no_df(
-                        normalized_task=task,
-                        normalized_code=normalized_code,
-                        route=route,
-                        qfq=qfq,
-                    )
-                except Exception as exc:
-                    results.append({"task": task, "rows": [], "error": str(exc)[:200]})
-                    continue
-                if not rows:
-                    results.append({"task": task, "rows": [], "error": "no_data"})
-                else:
-                    results.append({"task": task, "rows": rows, "error": None})
-            return {
-                "results": results,
-                "chunk_hit_tasks": 0,
-                "chunk_network_page_calls": 0,
-            }
-
-        category = self._freq_to_category(base_freq)
-        source = str(route.get("source", "std")).strip().lower()
-        page_size = self._kline_page_size(source)
-        max_pages = int(_DEFAULT_MAX_KLINE_PAGES)
-        market = int(route.get("market", 0))
-
-        chunk_hit_tasks = 0
-        chunk_network_page_calls = 0
-        results: List[Dict[str, Any]] = []
-        normalized_bar_by_dt_key: Dict[str, Dict[str, Any]] = {}
-
-        partition = self._shared_chunk_cache.acquire_partition(base_code, base_freq)
-        try:
-            cache_rows = partition["cache_rows"]
-            _n_ref = [partition["_n"]]
-            oldest_cached_dt = partition["oldest_dt"]
-            newest_cached_dt = partition["newest_dt"]
-            page_start = partition["page_start"]
-            fetched_pages = partition["fetched_pages"]
-            history_exhausted = bool(partition.get("history_exhausted", False))
-
-            for task in task_items:
-                try:
-                    start_dt = self._to_datetime_no_df(task["start_time"])
-                    end_dt = self._to_datetime_no_df(task["end_time"])
-                except Exception as exc:
-                    results.append({"task": task, "rows": [], "error": str(exc)[:200]})
-                    continue
-
-                if start_dt > end_dt:
-                    results.append(
-                        {
-                            "task": task,
-                            "rows": [],
-                            "error": "start_time 不能晚于 end_time",
-                        }
-                    )
-                    continue
-
-                before_calls = int(chunk_network_page_calls)
-                # 写分区：分页拉取并 merge 进租约分区（仅未命中缓存或需补新页时进入）
-                while True:
-                    covered = (
-                        oldest_cached_dt is not None and oldest_cached_dt <= start_dt
-                    )
-                    stale = not self._chunk_cache_covers_end_dt(
-                        newest_cached_dt, end_dt, base_freq
-                    )
-                    if covered and not stale:
-                        break
-                    if history_exhausted:
-                        break
-                    if fetched_pages >= max_pages:
-                        break
-                    page_rows = self._fetch_kline_page_rows_no_df(
-                        source=source,
-                        market=market,
-                        code=normalized_code,
-                        category=category,
-                        start=page_start,
-                        page_size=page_size,
-                        qfq=qfq,
-                    )
-                    fetched_pages += 1
-                    chunk_network_page_calls += 1
-                    if not page_rows:
-                        history_exhausted = True
-                        break
-                    page_oldest, page_newest = self._merge_chunk_cache_page_rows(
-                        page_rows=page_rows, cache_rows=cache_rows, _n_ref=_n_ref
-                    )
-                    if page_oldest is not None and (
-                        oldest_cached_dt is None or page_oldest < oldest_cached_dt
-                    ):
-                        oldest_cached_dt = page_oldest
-                    if page_newest is not None and (
-                        newest_cached_dt is None or page_newest > newest_cached_dt
-                    ):
-                        newest_cached_dt = page_newest
-                    page_start += len(page_rows)
-                    if len(page_rows) < page_size:
-                        history_exhausted = True
-                    if (
-                        oldest_cached_dt is not None
-                        and oldest_cached_dt <= start_dt
-                        and not self._chunk_cache_covers_end_dt(
-                            newest_cached_dt, end_dt, base_freq
-                        )
-                    ):
-                        break
-                    if history_exhausted:
-                        break
-
-                # 读分区：仅扫描 [0,_n) 有效槽位，按任务时间窗过滤（不触碰 _n 之后残留槽位）
-                filtered_raw: List[Dict[str, Any]] = []
-                _n = _n_ref[0]
-                for j in range(_n):
-                    dt_key, row = cache_rows[j]
-                    if not isinstance(row, dict):
-                        continue
-                    if dt_key < start_dt or dt_key > end_dt:
-                        continue
-                    filtered_raw.append(row)
-
-                pending_raw = [
-                    row
-                    for row in filtered_raw
-                    if self._dt_key_for_raw_kline_row(row)
-                    not in normalized_bar_by_dt_key
-                ]
-                if pending_raw:
-                    newly = self._normalize_stock_kline_rows(
-                        rows=pending_raw,
-                        source=source,
-                        market=market,
-                        code=str(normalized_code),
-                        freq=base_freq,
-                        start_dt=start_dt,
-                        end_dt=end_dt,
-                    )
-                    for nr in newly:
-                        dt_key = self._dt_key_for_raw_kline_row(
-                            {"datetime": nr.get("datetime")}
-                        )
-                        if dt_key is not None:
-                            normalized_bar_by_dt_key[dt_key] = nr
-
-                window_keys: List[str] = []
-                seen_window_k: set[str] = set()
-                for row in filtered_raw:
-                    k = self._dt_key_for_raw_kline_row(row)
-                    if k is None or k in seen_window_k:
-                        continue
-                    seen_window_k.add(k)
-                    window_keys.append(k)
-                window_keys.sort()
-                rows = [
-                    normalized_bar_by_dt_key[k]
-                    for k in window_keys
-                    if k in normalized_bar_by_dt_key
-                ]
-                if int(chunk_network_page_calls) == int(before_calls):
-                    chunk_hit_tasks += 1
-                if not rows:
-                    results.append({"task": task, "rows": [], "error": "no_data"})
-                else:
-                    results.append({"task": task, "rows": rows, "error": None})
-
-            partition["_n"] = _n_ref[0]
-            partition["oldest_dt"] = oldest_cached_dt
-            partition["newest_dt"] = newest_cached_dt
-            partition["page_start"] = page_start
-            partition["fetched_pages"] = fetched_pages
-            partition["history_exhausted"] = history_exhausted
-        finally:
-            self._shared_chunk_cache.soft_delete(base_code, base_freq)
-
-        return {
-            "results": results,
-            "chunk_hit_tasks": int(chunk_hit_tasks),
-            "chunk_network_page_calls": int(chunk_network_page_calls),
-        }
-
-    def get_block_kline_rows_for_chunk_tasks(
-        self,
-        tasks: List[Dict[str, Any]],
-        enable_cache: bool,
-        qfq: bool = True,
-    ) -> Dict[str, Any]:
-        """
-        输入同一板块的 chunk 任务，输出逐任务 K 线。
-
-        输入：tasks 含 block_name/freq/start_time/end_time 与已解析路由；qfq 为前复权开关。
-        输出：与指数 chunk 相同的结果字典，行字段为 block_name。
-        用途：复用指数分页，请求命令为 get_block_bars。
-        边界条件：任务缺少路由时抛 ValueError，不走指数名称目录。
-        """
-        result = self.get_index_kline_rows_for_chunk_tasks(
-            tasks,
-            enable_cache,
-            symbol_field="block_name",
-            bars_api="get_block_bars",
-            include_code=False,
-            qfq=bool(qfq),
-        )
-        # 合法空页/区间无行情不是任务失败；网络和解析异常仍保留原错误。
-        for item in result["results"]:
-            if item.get("error") == "no_data":
-                item["error"] = None
-        return result
-
-    def get_index_kline_rows_for_chunk_tasks(
-        self,
-        tasks: List[Dict[str, Any]],
-        enable_cache: bool,
-        symbol_field: str = "index_name",
-        bars_api: str = "get_index_bars",
-        include_code: bool = True,
-        qfq: bool = True,
-    ) -> Dict[str, Any]:
-        """
-        执行同 `index_name+freq` 的指数 chunk 任务并返回逐任务结果。
-
-        输入：
-        1. tasks: 任务列表，元素至少包含 index_name/freq/start_time/end_time。
-        2. enable_cache: 是否启用 chunk 级轻量缓存。
-        输出：
-        1. 结果字典：{"results":[{"task","rows","error"}...], "chunk_hit_tasks", "chunk_network_page_calls"}。
-        用途：
-        1. 在 chunk 内按 `start_time` 升序执行任务，尽量复用前序任务已拉取的指数原始 bar 缓存。
-        边界条件：
-        1. 若任务不属于同一 index_name+freq，直接抛 ValueError。
-        2. `chunk_network_page_calls` 统计的是分页请求次数；发生分页时会累计多次。
-        3. 指数无复权；标准行情 reserved0 由 get_index_bars 写死为 0。
-        """
-        raw_tasks = list(tasks or [])
-        if not raw_tasks:
-            return {"results": [], "chunk_hit_tasks": 0, "chunk_network_page_calls": 0}
-
-        normalized_tasks: List[Dict[str, Any]] = []
-        for item in raw_tasks:
-            normalized_tasks.append(
-                self._normalize_index_task_payload_no_df(
-                    item, symbol_field=symbol_field
-                )
-            )
-
-        base_symbol = normalized_tasks[0][symbol_field]
-        base_freq = str(normalized_tasks[0]["freq"]).strip()
-        for task in normalized_tasks[1:]:
-            if (
-                task[symbol_field] != base_symbol
-                or str(task["freq"]).strip() != base_freq
-            ):
-                raise ValueError(f"chunk 任务必须属于同一 {symbol_field}+freq")
-
-        ordered_tasks = sorted(
-            list(enumerate(normalized_tasks)),
-            key=lambda item: (
-                self._to_datetime_no_df(item[1]["start_time"]),
-                self._to_datetime_no_df(item[1]["end_time"]),
-                int(item[0]),
-            ),
-        )
-        task_items = [dict(item[1]) for item in ordered_tasks]
-
-        first_task = dict(task_items[0])
-        pre_route_source = (
-            str(first_task.get("_index_route_source", "")).strip().lower()
-        )
-        pre_route_code = str(first_task.get("_index_route_code", "")).strip()
-        pre_route_name = str(first_task.get("_index_route_name", "")).strip()
-        try:
-            pre_route_market = int(first_task.get("_index_route_market", -1))
-        except Exception:
-            pre_route_market = -1
-        if (
-            pre_route_source in {"std", "ex"}
-            and pre_route_code != ""
-            and pre_route_market >= 0
-        ):
-            route = {
-                "name": pre_route_name if pre_route_name != "" else base_symbol,
-                "source": pre_route_source,
-                "market": pre_route_market,
-                "code": pre_route_code,
-                "bars_api": bars_api,
-            }
-        elif bars_api == "get_block_bars":
-            raise ValueError("板块任务缺少代码路由")
-        else:
-            route = dict(self.resolve_index_name(index_name=base_symbol, refresh=False))
-            route["bars_api"] = bars_api
-
-        if not bool(enable_cache):
-            results: List[Dict[str, Any]] = []
-            for task in task_items:
-                try:
-                    rows = self._fetch_index_rows_for_task_with_route_no_df(
-                        normalized_task=task,
-                        route=route,
-                        symbol_field=symbol_field,
-                        include_code=include_code,
-                        qfq=bool(qfq),
-                    )
-                except Exception as exc:
-                    results.append({"task": task, "rows": [], "error": str(exc)[:200]})
-                    continue
-                if not rows:
-                    results.append({"task": task, "rows": [], "error": "no_data"})
-                else:
-                    results.append({"task": task, "rows": rows, "error": None})
-            return {
-                "results": results,
-                "chunk_hit_tasks": 0,
-                "chunk_network_page_calls": 0,
-            }
-
-        category = self._freq_to_category(base_freq)
-        source = str(route.get("source", "std")).strip().lower()
-        route_code = str(route.get("code", "")).strip()
-        route_name = (
-            base_symbol
-            if symbol_field == "block_name"
-            else str(route.get("name", base_symbol)).strip() or base_symbol
-        )
-        page_size = self._kline_page_size(source)
-        max_pages = int(_DEFAULT_MAX_KLINE_PAGES)
-
-        chunk_hit_tasks = 0
-        chunk_network_page_calls = 0
-        results: List[Dict[str, Any]] = []
-        normalized_bar_by_dt_key: Dict[str, Dict[str, Any]] = {}
-
-        partition = self._shared_chunk_cache.acquire_partition(base_symbol, base_freq)
-        try:
-            self._ensure_index_chunk_route_valid(partition, route)
-            cache_rows = partition["cache_rows"]
-            _n_ref = [partition["_n"]]
-            oldest_cached_dt = partition["oldest_dt"]
-            newest_cached_dt = partition["newest_dt"]
-            page_start = partition["page_start"]
-            fetched_pages = partition["fetched_pages"]
-            history_exhausted = bool(partition.get("history_exhausted", False))
-            route_refreshed = False
-
-            for task in task_items:
-                try:
-                    start_dt = self._to_datetime_no_df(task["start_time"])
-                    end_dt = self._to_datetime_no_df(task["end_time"])
-                except Exception as exc:
-                    results.append({"task": task, "rows": [], "error": str(exc)[:200]})
-                    continue
-                if start_dt > end_dt:
-                    results.append(
-                        {
-                            "task": task,
-                            "rows": [],
-                            "error": "start_time 不能晚于 end_time",
-                        }
-                    )
-                    continue
-
-                before_calls = int(chunk_network_page_calls)
-                # 写分区：分页拉取并 merge 进租约分区
-                while True:
-                    covered = (
-                        oldest_cached_dt is not None and oldest_cached_dt <= start_dt
-                    )
-                    stale = not self._chunk_cache_covers_end_dt(
-                        newest_cached_dt, end_dt, base_freq
-                    )
-                    if covered and not stale:
-                        break
-                    if history_exhausted:
-                        break
-                    if fetched_pages >= max_pages:
-                        break
-                    try:
-                        page_rows = self._fetch_index_kline_page_rows_no_df(
-                            route=route,
-                            category=category,
-                            start=page_start,
-                            page_size=page_size,
-                            qfq=bool(qfq),
-                        )
-                    except Exception:
-                        if self._is_block_bars_route(route) or route_refreshed:
-                            raise
-                        route = self.resolve_index_name(
-                            index_name=base_symbol, refresh=True
-                        )
-                        route_refreshed = True
-                        self._ensure_index_chunk_route_valid(partition, route)
-                        route_code = str(route.get("code", "")).strip()
-                        route_name = (
-                            str(route.get("name", base_symbol)).strip() or base_symbol
-                        )
-                        page_rows = self._fetch_index_kline_page_rows_no_df(
-                            route=route,
-                            category=category,
-                            start=page_start,
-                            page_size=page_size,
-                            qfq=bool(qfq),
-                        )
-                    fetched_pages += 1
-                    chunk_network_page_calls += 1
-                    if not page_rows:
-                        history_exhausted = True
-                        break
-                    page_oldest, page_newest = self._merge_chunk_cache_page_rows(
-                        page_rows=page_rows,
-                        cache_rows=cache_rows,
-                        _n_ref=_n_ref,
-                    )
-                    if page_oldest is not None and (
-                        oldest_cached_dt is None or page_oldest < oldest_cached_dt
-                    ):
-                        oldest_cached_dt = page_oldest
-                    if page_newest is not None and (
-                        newest_cached_dt is None or page_newest > newest_cached_dt
-                    ):
-                        newest_cached_dt = page_newest
-                    page_start += len(page_rows)
-                    if len(page_rows) < page_size:
-                        history_exhausted = True
-                    if (
-                        oldest_cached_dt is not None
-                        and oldest_cached_dt <= start_dt
-                        and not self._chunk_cache_covers_end_dt(
-                            newest_cached_dt, end_dt, base_freq
-                        )
-                    ):
-                        break
-                    if (
-                        oldest_cached_dt is not None
-                        and oldest_cached_dt <= start_dt
-                        and self._chunk_cache_covers_end_dt(
-                            newest_cached_dt, end_dt, base_freq
-                        )
-                    ):
-                        break
-                    if history_exhausted:
-                        break
-
-                # 读分区：仅扫描 [0,_n) 有效槽位，按任务时间窗过滤
-                filtered_raw: List[Dict[str, Any]] = []
-                _n = _n_ref[0]
-                for j in range(_n):
-                    dt_key, row = cache_rows[j]
-                    if not isinstance(row, dict):
-                        continue
-                    if dt_key < start_dt or dt_key > end_dt:
-                        continue
-                    filtered_raw.append(row)
-
-                pending_raw = [
-                    row
-                    for row in filtered_raw
-                    if self._dt_key_for_raw_kline_row(row)
-                    not in normalized_bar_by_dt_key
-                ]
-                if pending_raw:
-                    newly = self._normalize_index_kline_rows(
-                        rows=pending_raw,
-                        index_name=route_name,
-                        route_code=route_code,
-                        freq=base_freq,
-                        start_dt=start_dt,
-                        end_dt=end_dt,
-                        name_field=symbol_field,
-                        include_code=include_code,
-                    )
-                    for nr in newly:
-                        dt_key = self._dt_key_for_raw_kline_row(
-                            {"datetime": nr.get("datetime")}
-                        )
-                        if dt_key is not None:
-                            normalized_bar_by_dt_key[dt_key] = nr
-
-                window_keys: List[str] = []
-                seen_window_k: set[str] = set()
-                for row in filtered_raw:
-                    k = self._dt_key_for_raw_kline_row(row)
-                    if k is None or k in seen_window_k:
-                        continue
-                    seen_window_k.add(k)
-                    window_keys.append(k)
-                window_keys.sort()
-                task_rows = [
-                    normalized_bar_by_dt_key[k]
-                    for k in window_keys
-                    if k in normalized_bar_by_dt_key
-                ]
-                if int(chunk_network_page_calls) == int(before_calls):
-                    chunk_hit_tasks += 1
-                if not task_rows:
-                    results.append({"task": task, "rows": [], "error": "no_data"})
-                else:
-                    results.append({"task": task, "rows": task_rows, "error": None})
-
-            partition["_n"] = _n_ref[0]
-            partition["oldest_dt"] = oldest_cached_dt
-            partition["newest_dt"] = newest_cached_dt
-            partition["page_start"] = page_start
-            partition["fetched_pages"] = fetched_pages
-            partition["history_exhausted"] = history_exhausted
-        finally:
-            self._shared_chunk_cache.soft_delete(base_symbol, base_freq)
-
-        return {
-            "results": results,
-            "chunk_hit_tasks": int(chunk_hit_tasks),
-            "chunk_network_page_calls": int(chunk_network_page_calls),
-        }
 
     def _record_failure(
         self, task: str, code: str, reason: str, detail: str, freq: str = ""
@@ -3959,12 +2584,6 @@ class UnifiedTdxClient:
             return self._beijing_std_route(code, "")
         return None
 
-    def _is_a_share_std(self, market: int, code: str) -> bool:
-        """输入标准市场与代码，输出是否为该市场的沪深 A 股，不含北交所。"""
-        return market in (TDXParams.MARKET_SZ, TDXParams.MARKET_SH) and (
-            std_stock_market(code) == market
-        )
-
     def _etf_name_compact(self, name: str) -> str:
         """输入原始名称，输出去掉全部空白后的名称；用于 ETF 名称匹配。"""
         return "".join(ch for ch in str(name or "") if not ch.isspace())
@@ -4083,36 +2702,6 @@ class UnifiedTdxClient:
         """输入周期字符串，输出频率字段；用于输出标准化；未知周期回退原值。"""
         p = str(freq).strip().lower()
         return self.FREQ_MAP.get(p, p)
-
-    def _chunk_cache_covers_end_dt(
-        self,
-        newest_cached_dt: Optional[dt.datetime],
-        end_dt: dt.datetime,
-        freq: str,
-    ) -> bool:
-        """
-        输入：缓存最新 bar 时间、任务 end_time、频率。
-        输出：True 表示缓存已覆盖 end_time 所需数据范围。
-        用途：chunk 分页终止；日线/周线/月线按日历日比较，避免 15:00 bar 对 16:00 end 误判 stale。
-        分钟/小时线按完整时刻比较：newest_cached_dt >= end_dt。
-        边界条件：newest_cached_dt 为 None 时返回 False。
-        """
-        if newest_cached_dt is None:
-            return False
-        normalized_freq = self._normalize_freq(freq)
-        if normalized_freq in {
-            "d",
-            "day",
-            "daily",
-            "w",
-            "week",
-            "weekly",
-            "m",
-            "month",
-            "monthly",
-        }:
-            return newest_cached_dt.date() >= end_dt.date()
-        return newest_cached_dt >= end_dt
 
     def _rebuild_future_zhulian_index(self) -> None:
         """根据当前商品期货码表重建「品种前缀 -> 主连代码」索引；码表为空则得到空索引。"""
@@ -4592,11 +3181,11 @@ class UnifiedTdxClient:
         从单条报价记录取对外最新价。
 
         输入：
-        1. row: `get_security_quotes` / `get_instrument_quote` 的一行。
+        1. row: 扩展行情 `get_instrument_quote` 返回的合约报价。
         输出：
         1. 正价浮点数；现价与昨收都非正则返回 None。
         用途：
-        1. 统一股票最新价取值；停牌回退昨收，未上市占位（现价与昨收都非正）记 None。
+        1. 合约无现价时回退昨收，两者都非正时返回 None。
         边界条件：
         1. 一次报价结果即终态，不再为 None 拆单重试。
         """
@@ -4899,22 +3488,31 @@ class UnifiedTdxClient:
         if need_ex:
             self._ensure_ex_catalog(refresh=refresh)
 
-    def _rebuild_stock_views_from_catalogs(self) -> None:
-        """从已加载的 std/ex 码表过滤出股票清单与路由。"""
-        records: List[Dict[str, Any]] = []
-        for item in self._std_catalog_records or []:
+    def _iter_std_stocks(self) -> Iterator[tuple[int, str, dict]]:
+        """从已加载的标准码表逐条返回市场、代码和原记录，跳过市场与号段不符的证券。"""
+        for item in self._std_catalog_records or ():
             code = str(item.get("code", "")).strip()
             try:
                 market = int(item.get("market", -1))
-            except Exception:
-                market = -1
-            if not code or market < 0 or not self._is_listed_std_stock(market, code):
+            except (TypeError, ValueError, OverflowError):
                 continue
+            if self._is_listed_std_stock(market, code):
+                yield market, code, item
+
+    def get_std_stock_targets(self) -> list[tuple[int, str]]:
+        """从当日标准码表返回按市场、代码排序的沪深北股票，独立于港股和默认查询范围。"""
+        self.ensure_code_catalog(need_std=True)
+        return sorted({(market, code) for market, code, _ in self._iter_std_stocks()})
+
+    def _rebuild_stock_views_from_catalogs(self) -> None:
+        """从已加载的 std/ex 码表过滤出股票清单与路由。"""
+        records: List[Dict[str, Any]] = []
+        for market, code, item in self._iter_std_stocks():
             records.append(
                 {
                     "code": code,
                     "name": str(item.get("name", "")).strip(),
-                    "market": int(market),
+                    "market": market,
                     "market_name": self._std_stock_market_name(market),
                     "source": "std",
                     "asset_type": "stock",
@@ -6057,99 +4655,6 @@ class UnifiedTdxClient:
         self.ensure_code_catalog(need_ex=True, refresh=True)
         self.get_all_future_list(return_df=True)
 
-    def get_board_quote_rows(
-        self,
-        page_size: int,
-        row_filter: Optional[Callable[[Dict[str, Any]], bool]] = None,
-    ) -> List[Dict[str, Any]]:
-        """
-        输入 054B 每页条数与可选行过滤器，输出符合条件的原始行情行。
-
-        用途：提供通用完整版面分页能力，过滤器可避免上层再扫描一遍结果。
-        边界：未传过滤器时保留全部行；空页或短页正常结束；None、重复页、非法行或偏移溢出抛错。
-        """
-        rows: List[Dict[str, Any]] = []
-        seen: set[Tuple[int, str]] = set()
-        start = 0
-        while start <= 0xFFFF:
-            try:
-                page = self._pool_call_allow_none(
-                    self.std_pool,
-                    "get_board_quote_page",
-                    start,
-                    page_size,
-                    _host_group="szshbj",
-                )
-            except Exception as exc:
-                self._record_failure(
-                    "board_quote", f"page@{start}", "exception", str(exc)
-                )
-                raise RuntimeError(f"054B 分页拉取失败: start={start}") from exc
-
-            if page is None:
-                detail = "054B 连接池重试耗尽后返回 None"
-                self._record_failure("board_quote", f"page@{start}", "none", detail)
-                raise RuntimeError(detail)
-            if not isinstance(page, (list, tuple)):
-                detail = f"054B 分页返回类型非法: {type(page).__name__}"
-                self._record_failure("board_quote", f"page@{start}", "invalid", detail)
-                raise RuntimeError(detail)
-
-            page_rows = list(page)
-            if not page_rows:
-                return rows
-
-            page_seen: set[Tuple[int, str]] = set()
-            for row in page_rows:
-                if not isinstance(row, dict) or row.get("parse_error"):
-                    detail = f"054B 分页含解析失败行: start={start}"
-                    self._record_failure(
-                        "board_quote", f"page@{start}", "invalid", detail
-                    )
-                    raise RuntimeError(detail)
-                try:
-                    market = int(row.get("market", -1))
-                except (TypeError, ValueError) as exc:
-                    detail = f"054B 市场号非法: start={start}"
-                    self._record_failure(
-                        "board_quote", f"page@{start}", "invalid", detail
-                    )
-                    raise RuntimeError(detail) from exc
-                code = str(row.get("code", "")).strip()
-                if market not in (0, 1, 2) or len(code) != 6 or not code.isdigit():
-                    detail = (
-                        f"054B 代码行非法: start={start}, "
-                        f"market={market}, code={code!r}"
-                    )
-                    self._record_failure(
-                        "board_quote", f"page@{start}", "invalid", detail
-                    )
-                    raise RuntimeError(detail)
-                key = (market, code)
-                if key in page_seen or key in seen:
-                    detail = f"054B 分页重复代码: start={start}, key={key!r}"
-                    self._record_failure(
-                        "board_quote", f"page@{start}", "repeated", detail
-                    )
-                    raise RuntimeError(detail)
-                page_seen.add(key)
-                seen.add(key)
-                if row_filter is None or row_filter(row):
-                    rows.append(row)
-
-            if len(page_rows) < page_size:
-                return rows
-            next_start = start + len(page_rows)
-            if next_start <= start or next_start > 0xFFFF:
-                detail = f"054B 分页偏移越界: {start} -> {next_start}"
-                self._record_failure("board_quote", f"page@{start}", "overflow", detail)
-                raise RuntimeError(detail)
-            start = next_start
-
-        detail = "054B 分页未在 16 位偏移范围内结束"
-        self._record_failure("board_quote", "page", "overflow", detail)
-        raise RuntimeError(detail)
-
     def _szshbj_quote_hosts(self) -> List[Tuple[str, int]]:
         """
         输入无，输出按连接池现有顺序排列的 szshbj 地址。
@@ -6330,6 +4835,32 @@ class UnifiedTdxClient:
                 last_error = exc
                 self._note_same_host_board_failure(host, str(exc))
         raise RuntimeError(f"054B 同站并行分页失败: {last_error}") from last_error
+
+    def get_stock_his_xdxr_groups(
+        self, stocks: list[tuple[int, str]]
+    ) -> Iterator[tuple[int, str, list[dict]]]:
+        """按输入顺序逐股产出历史事件，保留空组，拉取失败时记录并抛错。
+
+        0x000F 可能只确认请求前缀。每次从首个未确认代码继续，避免重复消费末尾附带的下一组。
+        """
+        group = "szshbj" if any(market == 2 for market, _ in stocks) else "szsh"
+        offset = 0
+        while offset < len(stocks):
+            page = stocks[offset : offset + MAX_XDXR_BATCH]
+            try:
+                result = self._pool_call_allow_none(
+                    self.std_pool, "get_xdxr_info_batch", page, _host_group=group
+                )
+                if not result or len(result) > len(page):
+                    raise RuntimeError("0x000F 未返回有效的证券组数")
+            except Exception as exc:
+                code = page[0][1]
+                self._record_failure("stock_his_xdxr", code, "exception", str(exc))
+                raise RuntimeError(
+                    f"0x000F 历史除权股本拉取失败，起始代码 {code}，已完成 {offset} 只"
+                ) from exc
+            yield from result
+            offset += len(result)
 
     def get_finance_info_batch_map(
         self,
@@ -6956,33 +5487,6 @@ class UnifiedTdxClient:
             return raw.decode("gbk"), "success"
         except UnicodeDecodeError:
             return raw.decode("gbk", "ignore"), "gbk_ignore_fallback"
-
-    @staticmethod
-    def _split_pool_host_label(label: str) -> Optional[Tuple[str, int]]:
-        """
-        输入 `host:port` 标签，输出 (host, port)。
-
-        输入：
-        1. label: `get_active_host()` 的返回值。
-        输出：
-        1. 能解析时为 (host, port)，否则 None。
-        用途：
-        1. 把目录所在站交给正文线程重新连接。
-        边界条件：
-        1. 只按最后一个冒号切分；空串或端口不是整数时返回 None。
-        """
-        text = str(label or "").strip()
-        if ":" not in text:
-            return None
-        host, port_text = text.rsplit(":", 1)
-        host = host.strip()
-        if not host:
-            return None
-        try:
-            port = int(port_text)
-        except ValueError:
-            return None
-        return host, port
 
     def _fetch_company_content(
         self,

@@ -48,7 +48,7 @@ class GetMarkets(BaseParser):
         pos += 2
 
         result = []
-        for i in range(cnt):
+        for _ in range(cnt):
             # 64byte for one
             (category, raw_name, market, raw_short_name, _, _unknown_bytes) = (
                 struct.unpack("<B32sB2s26s2s", body_buf[pos : pos + 64])

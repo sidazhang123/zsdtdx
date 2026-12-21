@@ -6,11 +6,11 @@
 职责：
 1. 提供股票/期货K线数据的并行获取能力。
 2. 使用全局 ThreadPoolExecutor 复用工作线程。
-3. 兼容旧版 DataFrame 聚合接口与新版 task payload 接口。
+3. 汇总期货 K 线数据，分发股票、指数及板块 K 线任务和公司信息。
 
 边界：
 1. 全局线程池在首次并行调用时创建，程序退出时统一关闭。
-2. 旧接口返回 DataFrame。同步任务返回 list[dict]。
+2. 期货 K 线返回 DataFrame。股票、指数及板块的同步 K 线任务返回 list[dict]。
 3. 带队列的异步 K 线与公司信息只经队列交付正文，job.result() 返回计数摘要；未带队列的 K 线以及同步公司信息仍返回全文。
 """
 
@@ -65,12 +65,6 @@ def _kline_symbol_field(kind: str) -> str:
     if key == "index":
         return "index_name"
     return "code"
-
-
-try:
-    import psutil
-except ImportError:
-    psutil = None
 
 
 # =============================================================================
@@ -420,7 +414,7 @@ def _snapshot_pool_epoch() -> int:
     输出：
     1. 当前线程池版本号（单调递增整数）。
     用途：
-    1. 让 async 自动预热逻辑判断“线程池是否已重建，需要重新预热”。
+    1. 在预热和销毁摘要中标识线程池代次。
     边界条件：
     1. 仅用于当前解释器内的状态比较。
     """
@@ -486,42 +480,6 @@ def _close_shared_client_context():
     _shared_client_holder = _shared_client_context = None
     if holder is not None:
         holder.close()
-
-
-def _target_pool_names(target: str = "both") -> Tuple[str, ...]:
-    """输入 std/ex/both，输出需要操作的连接池属性名；非法值回退 both。"""
-    normalized = str(target or "both").strip().lower()
-    if normalized == "std":
-        return ("std_pool",)
-    if normalized == "ex":
-        return ("ex_pool",)
-    return ("std_pool", "ex_pool")
-
-
-def _cleanup_dead_thread_connections(target: str = "both") -> None:
-    """
-    清理已退出短生命周期线程遗留的连接。
-
-    输入：
-    1. 无显式输入参数。
-    输出：
-    1. 无返回值。
-    用途：
-    1. 防止公司信息内部短生命周期线程遗留 socket。
-    边界条件：
-    1. 若上下文未初始化或不支持清理接口则静默跳过。
-    """
-    context = _shared_client_context
-    if context is None:
-        return
-    for pool_name in _target_pool_names(target):
-        pool = getattr(context, pool_name, None)
-        cleaner = getattr(pool, "cleanup_dead_thread_connections", None)
-        if callable(cleaner):
-            try:
-                cleaner()
-            except Exception:
-                pass
 
 
 def _ensure_shared_client_context():
@@ -650,9 +608,7 @@ def prewarm_parallel_fetcher(
                         submit_timeout=max(0.0, round_deadline - time.monotonic()),
                     )
                 )
-            done, pending = wait(
-                futures, timeout=max(0.0, round_deadline - time.monotonic())
-            )
+            done, _ = wait(futures, timeout=max(0.0, round_deadline - time.monotonic()))
             idents.update(
                 f.result() for f in done if not f.cancelled() and f.exception() is None
             )
@@ -722,24 +678,14 @@ class TaskChunk:
         """
         return int(len(self.tasks))
 
-    def to_payload(self, *, enable_cache: bool) -> Dict[str, Any]:
-        """
-        输入：
-        1. enable_cache: 是否启用该分片的轻量缓存。
-        输出：
-        1. 可独立提交给线程运行时的字典。
-        用途：
-        1. 用于 线程池 的参数传输。
-        边界条件：
-        1. tasks 会被复制，避免调用方原地修改导致竞态。
-        """
+    def to_payload(self) -> Dict[str, Any]:
+        """将当前分片转成线程任务字典，复制任务明细以隔离调用方的原地修改。"""
         return {
             "chunk_id": str(self.chunk_id),
             "code": str(self.code),
             "freq": str(self.freq),
             "route_source": str(self.route_source),
             "task_count": int(self.task_count),
-            "enable_cache": bool(enable_cache),
             "tasks": [dict(item) for item in self.tasks],
         }
 
@@ -779,7 +725,7 @@ def _normalize_task_payload(task: Dict[str, Any]) -> Dict[str, str]:
     输出：
     1. 标准化后的任务字典（全部字符串字段）。
     用途：
-    1. 统一 sync/async、串行/并行路径的任务结构。
+    1. 统一同步与异步股票 K 线任务的结构。
     边界条件：
     1. 缺失必填字段时抛 ValueError。
     """
@@ -1083,7 +1029,6 @@ def _prepare_one_task_chunk(chunk_payload: Dict[str, Any]) -> Dict[str, Any]:
     build_payload = profile["build_payload"]
     chunk_id = str(chunk_payload.get("chunk_id", ""))
     raw_tasks = list(chunk_payload.get("tasks") or [])
-    enable_cache = bool(chunk_payload.get("enable_cache", False))
 
     task_detail: List[Dict[str, Any]] = []
     normalized_tasks: List[Dict[str, Any]] = []
@@ -1141,7 +1086,6 @@ def _prepare_one_task_chunk(chunk_payload: Dict[str, Any]) -> Dict[str, Any]:
         .lower(),
         "preferred_host": chunk_payload.get("preferred_host"),
         "raw_tasks": raw_tasks,
-        "enable_cache": enable_cache,
         "task_detail": task_detail,
         "normalized_tasks": normalized_tasks,
         "payloads": payloads,
@@ -1413,17 +1357,13 @@ class ParallelKlineFetcher:
         self.config = self._load_config()
 
         parallel_cfg = self.config.get("parallel", {})
-        # get_future_kline 的 DataFrame 批处理仍使用这四项，不再从配置读取。
+        # 期货 K 线批量请求的总超时固定为 300 秒。
         self.parallel_total_timeout_seconds = 300.0
-        self.force_recycle_on_timeout = True
-        self.timeout_fallback_to_serial = True
-        self.task_chunk_cache_min_tasks = 2
         self.task_chunk_max_inflight_multiplier = self._safe_int_config(
             parallel_cfg.get("task_chunk_max_inflight_multiplier"),
             default=2,
             minimum=1,
         )
-        self.adaptive_concurrency_enabled = True
         self.threads_per_host_std = self._safe_int_config(
             parallel_cfg.get("threads_per_host_std"),
             default=4,
@@ -1451,7 +1391,6 @@ class ParallelKlineFetcher:
         self.auto_prewarm_require_all_threads = False
         self.auto_prewarm_timeout_seconds = 60.0
         self.auto_prewarm_max_rounds = 3
-        self.chunk_reconnect_on_unavailable = True
         self.chunk_timeout_seconds = self._safe_float_config(
             parallel_cfg.get("chunk_timeout_seconds"),
             default=30.0,
@@ -1466,11 +1405,8 @@ class ParallelKlineFetcher:
         self.num_threads = self._safe_int_config(
             parallel_cfg.get("thread_workers"), default=44, minimum=1
         )
-        self.company_info_stock_workers = 1
-        self.company_info_category_workers = 1
         self.company_info_codes_per_chunk = 1
         self.company_info_max_inflight_multiplier = 2
-        self._auto_prewarm_lock = threading.Lock()
         # 地址探测延迟到已知任务路由后按侧执行，避免纯 std/ex 调用触碰无关地址池。
 
     def _build_chunk_task_detail(
@@ -1503,80 +1439,6 @@ class ParallelKlineFetcher:
 
         if include_full_tasks_debug:
             payload["tasks"] = task_detail
-        return payload
-
-    def _build_chunk_failure_payload(
-        self,
-        *,
-        chunk_failures: List[Tuple[str, str, str]],
-        task_detail: List[Dict[str, Any]],
-    ) -> Dict[str, Any]:
-        """
-        构建 chunk 失败任务明细字段。
-
-        输入：
-        1. chunk_failures: 失败列表，元素格式为 (code, freq, error)。
-        2. task_detail: 当前 chunk 的任务明细（含 start_time/end_time）。
-        输出：
-        1. 失败明细字段字典（failure_codes/failure_tasks）。
-        用途：
-        1. 让上游维护链路可精确识别 no_data 的 code+freq+窗口，避免仅靠采样推断。
-        边界条件：
-        1. 无失败时返回空字典。
-        2. failure_tasks 默认按 sample_size 截断，避免 detail 过大。
-        """
-
-        if not chunk_failures:
-            return {}
-
-        options = _read_log_detail_options()
-        sample_size = int(options.get("sample_size", 8) or 8)
-        sample_size = max(1, min(200, sample_size))
-        include_full_tasks_debug = bool(options.get("include_full_tasks_debug", False))
-        max_failure_items = (
-            len(chunk_failures) if include_full_tasks_debug else max(200, sample_size)
-        )
-
-        task_lookup: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        for item in task_detail:
-            if not isinstance(item, dict):
-                continue
-            code = str(item.get("code") or "").strip()
-            freq = str(item.get("freq") or "").strip()
-            if not code or not freq:
-                continue
-            task_lookup[(code, freq)] = item
-
-        failure_codes: List[str] = []
-        failure_code_set: set[str] = set()
-        failure_tasks: List[Dict[str, Any]] = []
-        for raw_code, raw_freq, raw_error in chunk_failures:
-            code = str(raw_code or "").strip()
-            freq = str(raw_freq or "").strip()
-            error = str(raw_error or "").strip()
-            if not code or not freq:
-                continue
-            if code not in failure_code_set:
-                failure_code_set.add(code)
-                failure_codes.append(code)
-            if len(failure_tasks) >= max_failure_items:
-                continue
-            matched = task_lookup.get((code, freq), {})
-            failure_tasks.append(
-                {
-                    "code": code,
-                    "freq": freq,
-                    "error": error,
-                    "start_time": matched.get("start_time"),
-                    "end_time": matched.get("end_time"),
-                }
-            )
-
-        payload: Dict[str, Any] = {}
-        if failure_codes:
-            payload["failure_codes"] = failure_codes
-        if failure_tasks:
-            payload["failure_tasks"] = failure_tasks
         return payload
 
     def _safe_float_config(
@@ -1713,8 +1575,8 @@ class ParallelKlineFetcher:
             raise ValueError("preprocessor_operator 必须返回 dict 或 None")
         return transformed
 
-    def _ensure_async_prewarm(self, target_threads=None):
-        """输入可选工作数，输出无；内核编译按需完成，不对异步启动建立网络连接。"""
+    def _ensure_async_prewarm(self) -> None:
+        """按配置的线程数准备异步运行时，无返回值。行情连接在执行任务时按需建立。"""
         _get_global_thread_runtime(self.num_threads)
 
     def _build_grouped_task_chunks(
@@ -1790,10 +1652,6 @@ class ParallelKlineFetcher:
         )
         return chunks
 
-    def _build_task_chunks(self, tasks: List[Dict[str, Any]]) -> List[TaskChunk]:
-        """构建股票任务 chunk（按 code+freq 分组）。"""
-        return self._build_grouped_task_chunks(tasks, group_key="code")
-
     def _iter_task_payloads_threaded(self, tasks, task_kind="stock", qfq=True):
         """输入任务，输出完成事件；sync 与 async 共用线程及配额预算。"""
         yield from self._iter_task_payloads_parallel_chunked(
@@ -1852,7 +1710,7 @@ class ParallelKlineFetcher:
                 and not runtime.stopped.is_set()
             ):
                 ex_pending = sum(
-                    chunk.route_source == "ex" for chunk, _ in pending.values()
+                    chunk.route_source == "ex" for chunk in pending.values()
                 )
                 order = (next_source, "ex" if next_source == "std" else "std")
                 source = next(
@@ -1867,7 +1725,7 @@ class ParallelKlineFetcher:
                     break
                 chunk = chunks[source].popleft()
                 next_source = "ex" if source == "std" else "std"
-                payload = chunk.to_payload(enable_cache=True)
+                payload = chunk.to_payload()
                 payload.update(
                     task_kind=task_kind,
                     qfq=qfq,
@@ -1888,7 +1746,7 @@ class ParallelKlineFetcher:
                 )
                 try:
                     future = runtime.submit(_run_thread_chunk, runtime, payload)
-                    pending[future] = (chunk, time.monotonic())
+                    pending[future] = chunk
                 except Exception as exc:
                     for task in chunk.tasks:
                         yield _build_task_payload_for_kind(
@@ -1912,7 +1770,7 @@ class ParallelKlineFetcher:
                 self.chunk_timeout_seconds * (1 + self.chunk_retry_max_attempts)
                 + self.chunk_watchdog_grace_seconds
             )
-            for future, (chunk, submitted) in list(pending.items()):
+            for future, chunk in list(pending.items()):
                 started = getattr(future, "_zsdtdx_state", {}).get("started")
                 if (
                     future not in done
@@ -2170,17 +2028,7 @@ class ParallelKlineFetcher:
         self._validate_queue(queue)
         normalized_tasks = [normalize_item(item) for item in list(tasks or [])]
         total_tasks = int(len(normalized_tasks))
-        symbol_field = _kline_symbol_field(kind)
-        unique_chunks = {
-            (
-                str(item.get("_route_source", "")).strip().lower(),
-                str(item.get(symbol_field, "")).strip(),
-                str(item.get("freq", "")).strip(),
-            )
-            for item in normalized_tasks
-        }
-        useful_threads = max(1, min(self.num_threads, len(unique_chunks)))
-        self._ensure_async_prewarm(target_threads=useful_threads)
+        self._ensure_async_prewarm()
 
         def _run_async_coordinator() -> Any:
             """
@@ -2356,67 +2204,6 @@ class ParallelKlineFetcher:
             return pd.DataFrame()
 
         return self._fetch_future_parallel(tasks, start_time, end_time)
-
-    def _fetch_future_serial(
-        self,
-        tasks: List[Tuple[str, str]],
-        start_time: Optional[str],
-        end_time: Optional[str],
-    ) -> pd.DataFrame:
-        """串行获取期货 K 线，返回合并后的 DataFrame。"""
-        all_data = []
-        failures = []
-
-        # 优先使用上下文客户端
-        context_client = UnifiedTdxClient.get_active_context_client()
-        if context_client is not None:
-            client = context_client
-            should_close = False
-        else:
-            client = UnifiedTdxClient(config_path=_active_config_path)
-            should_close = True
-
-        try:
-            for code, freq in tasks:
-                try:
-                    batch_count = 0
-                    for df in client.get_future_kline(
-                        codes=code, freq=freq, start_time=start_time, end_time=end_time
-                    ):
-                        if isinstance(df, pd.DataFrame) and not df.empty:
-                            all_data.append(df)
-                            batch_count += 1
-
-                    # 如果没有获取到任何数据，记录为失败
-                    if batch_count == 0:
-                        failures.append((code, freq, "no_data"))
-
-                except Exception as e:
-                    error_msg = str(e)[:100]
-                    failures.append((code, freq, error_msg))
-                    _emit_log("error", f"[Serial Fetch Error] {code}/{freq}: {e}")
-                    continue
-
-            # 记录失败信息到上下文客户端（如果存在）
-            if (
-                failures
-                and context_client
-                and hasattr(context_client, "_record_failure")
-            ):
-                for code, freq, error in failures:
-                    context_client._record_failure(
-                        "future_kline", code, "fetch_error", error, freq
-                    )
-        finally:
-            if should_close:
-                try:
-                    client.close()
-                except Exception as exc:
-                    _emit_log("error", f"[Serial Fetch] 关闭客户端失败: {exc}")
-
-        if all_data:
-            return pd.concat(all_data, ignore_index=True)
-        return pd.DataFrame()
 
     def _fetch_future_parallel(self, tasks, start_time, end_time):
         """输入期货组合，输出 DataFrame；逐标的周期有界提交，异常不串行补拉。"""
@@ -2623,8 +2410,6 @@ def _iter_company_info_chunk_results(
         normalized_codes[i : i + chunk_size]
         for i in range(0, len(normalized_codes), chunk_size)
     ]
-    stock_workers = 1
-    category_workers = 1
     max_inflight = max(
         1,
         int(fetcher.num_threads) * int(fetcher.company_info_max_inflight_multiplier),
@@ -2637,8 +2422,8 @@ def _iter_company_info_chunk_results(
             "codes": len(normalized_codes),
             "chunks": len(chunks),
             "num_threads": int(fetcher.num_threads),
-            "stock_workers": int(stock_workers),
-            "category_workers": int(category_workers),
+            "stock_workers": 1,
+            "category_workers": 1,
             "max_inflight": int(max_inflight),
         },
     )
@@ -2649,12 +2434,7 @@ def _iter_company_info_chunk_results(
 
     def _submit(idx: int) -> None:
         """输入 chunk 下标，提交到线程池。"""
-        payload = {
-            "codes": chunks[idx],
-            "category": category,
-            "stock_workers": stock_workers,
-            "category_workers": category_workers,
-        }
+        payload = {"codes": chunks[idx], "category": category}
         pending[executor.submit(_fetch_company_info_chunk, executor, payload)] = idx
 
     while pending or next_idx < len(chunks):

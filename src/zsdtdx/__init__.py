@@ -17,6 +17,7 @@ from zsdtdx.simple_api import (
     get_runtime_metadata,
     get_stock_code_name,
     get_stock_concepts,
+    get_stock_his_xdxr,
     get_stock_kline,
     get_stock_stat,
     prewarm_parallel_fetcher,
@@ -25,7 +26,7 @@ from zsdtdx.simple_api import (
 )
 from zsdtdx.engine.unified_client import UnifiedTdxClient
 
-__version__ = "3.0.17"
+__version__ = "3.0.18"
 
 __all__ = [
     "__version__",
@@ -42,6 +43,7 @@ __all__ = [
     "get_block_names",
     "get_all_future_list",
     "get_stock_kline",
+    "get_stock_his_xdxr",
     "get_stock_stat",
     "get_company_info",
     "get_index_kline",

@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from tests.manual.compare_std_host_bars import FORCE_STOCKS, _pick_stocks
+from tests.standard_daily import get_k_data
 from zsdtdx.biz import stock_stat
 from zsdtdx.engine.unified_client import UnifiedTdxClient
 from zsdtdx.net.hq import TdxHq_API
@@ -78,7 +79,7 @@ def test_get_k_data_market(code, market):
     """按六位代码检查日线请求市场，北交所与沪市 9 开头证券须分开。"""
     api = TdxHq_API()
     api.get_security_bars = Mock(return_value=[])
-    api.get_k_data(code, "2026-01-01", "2026-01-31")
+    get_k_data(api, code, "2026-01-01", "2026-01-31")
     assert api.get_security_bars.call_args.args[1:3] == (market, code)
 
 

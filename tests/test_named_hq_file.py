@@ -166,9 +166,9 @@ def test_get_etf_code_name_map_uses_full_remote_names():
 def test_a_share_std_unchanged_by_etf_rules():
     """输入：mock 客户端。输出：断言。用途：15/51 段仍非 A 股。边界：离线。"""
     client = _etf_client()
-    assert client._is_a_share_std(0, "000001") is True
-    assert client._is_a_share_std(0, "159915") is False
-    assert client._is_a_share_std(1, "510300") is False
+    assert client._is_listed_std_stock(0, "000001") is True
+    assert client._is_listed_std_stock(0, "159915") is False
+    assert client._is_listed_std_stock(1, "510300") is False
 
 
 def test_ensure_etf_name_catalog_merges_board_files():

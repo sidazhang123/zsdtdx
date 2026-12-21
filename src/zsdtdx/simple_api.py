@@ -5,6 +5,7 @@
 2. 统一 task 输入（StockKlineTask / IndexKlineTask / BlockKlineTask 或等价 dict）并完成时间窗口标准化。
 3. 提供同步/异步两种股票/指数/板块指数 K 线任务获取模式。
 4. 暴露并行线程执行器生命周期管理入口（prewarm/restart/destroy）。
+5. 按全市场或指定代码获取历史除权除息及股本变动明细。
 
 数据契约：
 1. 股票/指数/板块任务仅传日期时，start/end 分别补齐为 09:30:00 / 16:00:00；期货为 09:00:00 / 15:00:00。
@@ -25,7 +26,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import pandas as pd
 
@@ -34,6 +35,7 @@ from zsdtdx.biz.block_kline import fetch_block_kline
 from zsdtdx.biz.company_info import fetch_company_info
 from zsdtdx.biz.future_kline import fetch_future_kline
 from zsdtdx.biz.index_kline import fetch_index_kline
+from zsdtdx.biz.stock_his_xdxr import fetch_stock_his_xdxr
 from zsdtdx.biz.stock_kline import fetch_stock_kline
 from zsdtdx.biz.stock_stat import fetch_stock_stat
 from zsdtdx.engine.parallel_fetcher import (
@@ -390,6 +392,29 @@ def get_stock_kline(
         preprocessor_operator=preprocessor_operator,
         mode=mode,
         qfq=qfq,
+    )
+
+
+def get_stock_his_xdxr(codes: str | Sequence[str] | None = None) -> list[dict]:
+    """批量获取沪深北股票的历史除权除息、分红送转和股本变动明细。
+
+    codes 为 None 时查询当日标准码表中的全部沪深北股票。指定一只或多只时，
+    传入六位字符串或字符串序列，可带 sz.、sh.、bj. 前缀，按首次出现顺序去重。
+    空序列、非股票号段和不匹配的前缀会报错。
+
+    返回扁平 list[dict]，每条事件含六位 code、date（YYYY-MM-DD）、category、
+    name 和各数值字段，保留同日事件顺序。无事件的股票不产生记录，全无事件返回 []。
+    分红和送转按每十股计，股本与增发数量为万股，价格为元/股。不适用的数值为 None。
+    保留服务端返回的未来事件，回测时需自行限定截止日期。
+    可单独调用，也可在 with get_client() 内复用连接。
+
+    示例：
+        get_stock_his_xdxr()
+        get_stock_his_xdxr(codes=["000001", "sh.600519", "bj.920001"])
+    """
+    return call_with_main_client(
+        lambda client: fetch_stock_his_xdxr(client, codes),
+        caller_name="get_stock_his_xdxr",
     )
 
 
@@ -845,6 +870,7 @@ __all__ = [
     "get_block_names",
     "get_all_future_list",
     "get_stock_kline",
+    "get_stock_his_xdxr",
     "get_stock_stat",
     "get_company_info",
     "get_index_kline",

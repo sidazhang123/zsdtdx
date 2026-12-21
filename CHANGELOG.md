@@ -1,3 +1,11 @@
+## v3.0.18 - 2026-12-21
+
+- 新增 `get_stock_his_xdxr(codes=None)`，从包根和 `simple_api` 均可导入。沪深北全市场、指定股票列表和单股共用批量 0x000F 请求。返回扁平 `list[dict]`，每条事件含 `code`、`date` 等 17 个字段，无事件的股票不产生记录。保留同日事件顺序和数值零，不适用的字段为 `None`。
+- 单股调用从 `TdxHq_API.get_xdxr_info(1, "600000")` 迁移到 `get_stock_his_xdxr("600000")`。按回包确认的证券组数续取，避免重复消费尾组。[全市场核验](docs/stock_his_xdxr_validation_2026-12-21.md)覆盖 5,587 只股票、188,546 条历史事件。
+- 清理旧行式分片、串行回退和未使用的调度参数。股票、指数、板块共用列式分页，版面单连接回归复用同站分页逻辑。[原有 19 个公开函数对照](docs/simple_api_cleanup_validation_2026-12-21.md)覆盖 34 个场景。
+- **底层兼容性**　移除单股解析类 `GetXdXrInfo`、未接入业务的分时及逐笔接口、扩展历史区间和报价列表、旧 K 线周期常量及 `get_datetime`。原始报文、证券及合约数量、五档探测迁至 `tests/manual/_probe_hq.py`，直接依赖这些内部接口的脚本需调整。
+- wheel 和源码包均排除测试与手工脚本，保留生产模块及默认配置。`psutil` 改为 `benchmark` 可选依赖。
+
 ## v3.0.17 - 2026-12-21
 
 - 修复 `TdxHq_API.get_xdxr_info()` 将类别 15 的转增比例写入 `panhouliutong` 的问题。类别 15「转增股本」沿用 `songzhuangu` 返回每 10 股转增数，四个股本字段均为 `None`。同日类别 9 的股本数据独立保留。

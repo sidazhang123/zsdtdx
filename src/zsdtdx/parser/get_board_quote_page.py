@@ -88,9 +88,7 @@ def parse_board_quote_body(body: bytes) -> List[Dict[str, Any]]:
         return []
     starts = find_board_record_starts(body, count, 4)
     if len(starts) != count:
-        raise ValueError(
-            f"054B 记录数不匹配: 声明 {count} 条，定位 {len(starts)} 条"
-        )
+        raise ValueError(f"054B 记录数不匹配: 声明 {count} 条，定位 {len(starts)} 条")
     cmd = GetSecurityQuotesCmd(client=None)
     rows: List[Dict[str, Any]] = []
     for i, start in enumerate(starts):
