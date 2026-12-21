@@ -39,6 +39,12 @@ pip install zsdtdx
 - `get_runtime_failures`
 - `get_runtime_metadata`
 
+### 底层除权股本事件
+
+`TdxHq_API.get_xdxr_info(market, code)` 返回逐条事件。自 3.0.16 起，类别 6「增发新股」用 `issue_price` 表示元/股、`issue_shares_wan` 表示本次增发的万股数，四个股本字段均为 `None`。其他事件的这两个发行字段均为 `None`。
+
+类别 8「增发新股上市」等股本记录用 `panqianliutong`、`panhouliutong` 表示变动前后流通股本，`qianzongguben`、`houzongguben` 表示变动前后总股本，单位均为万股。协议采用小端 float32，折算到股时可能有舍入误差。计算换手率时应跳过股本缺失的事件，注意数据源可能只提供期末快照。
+
 ## 运行环境与依赖
 
 - Python: `>=3.10`

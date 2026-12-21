@@ -17,7 +17,7 @@ from collections import OrderedDict
 
 import six
 
-from zsdtdx.util.helper import get_datetime, get_volume
+from zsdtdx.util.helper import get_datetime
 from zsdtdx.parser.base import BaseParser
 
 XDXR_CATEGORY_MAPPING = {
@@ -58,88 +58,42 @@ class GetXdXrInfo(BaseParser):
         self.send_pkg = pkg
 
     def parseResponse(self, body_buf):
-        """
-        输入：
-        1. body_buf: 输入参数，约束以协议定义与函数实现为准。
-        输出：
-        1. 返回值语义由函数实现定义；无返回时为 `None`。
-        用途：
-        1. 执行 `parseResponse` 对应的协议处理、数据解析或调用适配逻辑。
-        边界条件：
-        1. 连接与重试由上层客户端负责；本函数只处理当前协议数据。
-        """
-        pos = 0
+        """解析除权回包，按原顺序返回事件列表，缺少完整头部时返回空列表。
 
+        股本及增发数量以万股为单位，发行价为元/股。保留协议单精度，
+        事件不适用的字段填 None。
+        """
         if len(body_buf) < 11:
             return []
 
-        pos += 9  # skip 9
-        (num,) = struct.unpack("<H", body_buf[pos : pos + 2])
-        pos += 2
-
+        (num,) = struct.unpack_from("<H", body_buf, 9)
+        pos = 11
         rows = []
-
-        def _get_v(v):
-            """
-            输入：
-            1. v: 输入参数，约束以协议定义与函数实现为准。
-            输出：
-            1. 返回值语义由函数实现定义；无返回时为 `None`。
-            用途：
-            1. 执行 `_get_v` 对应的协议处理、数据解析或调用适配逻辑。
-            边界条件：
-            1. 连接与重试由上层客户端负责；本函数只处理当前协议数据。
-            """
-            if v == 0:
-                return 0
-            else:
-                return get_volume(v)
-
-        market, code = struct.unpack("<B6s", body_buf[:7])
-        for i in range(num):
-            pos += 7
-            # noused = struct.unpack(u"<B", body_buf[pos: pos+1])
-            pos += 1  # skip a byte
-            year, month, day, hour, _minute, pos = get_datetime(9, body_buf, pos)
-            (category,) = struct.unpack("<B", body_buf[pos : pos + 1])
-            pos += 1
-
-            # b'\x00\xe8\x00G' => 33000.00000
-            # b'\x00\xc0\x0fF' => 9200.00000
-            # b'\x00@\x83E' => 4200.0000
+        for _ in range(num):
+            # 每条记录的市场、代码及保留位共占 8 字节。
+            year, month, day, _, _, pos = get_datetime(9, body_buf, pos + 8)
+            category, first, second, third, fourth = struct.unpack_from(
+                "<B4f", body_buf, pos
+            )
+            pos += 17
 
             suogu = None
-            panqianliutong, panhouliutong, qianzongguben, houzongguben = (
-                None,
-                None,
-                None,
-                None,
-            )
-            songzhuangu, fenhong, peigu, peigujia = None, None, None, None
-            fenshu, xingquanjia = None, None
+            panqianliutong = panhouliutong = qianzongguben = houzongguben = None
+            issue_price = issue_shares_wan = None
+            songzhuangu = fenhong = peigu = peigujia = None
+            fenshu = xingquanjia = None
             if category == 1:
-                fenhong, peigujia, songzhuangu, peigu = struct.unpack(
-                    "<ffff", body_buf[pos : pos + 16]
-                )
-            elif category in [11, 12]:
-                (_, _, suogu, _) = struct.unpack("<IIfI", body_buf[pos : pos + 16])
-            elif category in [13, 14]:
-                xingquanjia, _, fenshu, _ = struct.unpack(
-                    "<fIfI", body_buf[pos : pos + 16]
-                )
+                fenhong, peigujia, songzhuangu, peigu = first, second, third, fourth
+            elif category == 6:
+                # 增发日记录发行价和本次发行数量，上市后的股本另见类别 8。
+                issue_price, issue_shares_wan = second, third
+            elif category in (11, 12):
+                suogu = third
+            elif category in (13, 14):
+                xingquanjia, fenshu = first, third
             else:
-                (
-                    panqianliutong_raw,
-                    qianzongguben_raw,
-                    panhouliutong_raw,
-                    houzongguben_raw,
-                ) = struct.unpack("<IIII", body_buf[pos : pos + 16])
-                panqianliutong = _get_v(panqianliutong_raw)
-                panhouliutong = _get_v(panhouliutong_raw)
-                qianzongguben = _get_v(qianzongguben_raw)
-                houzongguben = _get_v(houzongguben_raw)
-
-            pos += 16
+                panqianliutong, qianzongguben = first, second
+                panhouliutong, houzongguben = third, fourth
 
             row = OrderedDict(
                 [
@@ -159,6 +113,8 @@ class GetXdXrInfo(BaseParser):
                     ("houzongguben", houzongguben),
                     ("fenshu", fenshu),
                     ("xingquanjia", xingquanjia),
+                    ("issue_price", issue_price),
+                    ("issue_shares_wan", issue_shares_wan),
                 ]
             )
             rows.append(row)

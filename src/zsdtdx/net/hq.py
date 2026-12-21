@@ -350,16 +350,10 @@ class TdxHq_API(BaseSocketClient):
 
     @update_last_ack_time
     def get_xdxr_info(self, market, code):
-        """
-        输入：
-        1. market: 输入参数，约束以协议定义与函数实现为准。
-        2. code: 输入参数，约束以协议定义与函数实现为准。
-        输出：
-        1. 返回值语义由函数实现定义；无返回时为 `None`。
-        用途：
-        1. 执行 `get_xdxr_info` 对应的协议处理、数据解析或调用适配逻辑。
-        边界条件：
-        1. 连接与重试由上层统一客户端负责；本函数只处理当前层数据。
+        """按市场号和证券代码返回除权及股本事件，未返回记录时为空列表。
+
+        股本单位为万股。类别 6 的 issue_price（元/股）与 issue_shares_wan
+        （万股）描述本次增发，四个变动前后股本字段均为 None。
         """
         cmd = GetXdXrInfo(self.client, lock=self.lock)
         cmd.setParams(market, code)
